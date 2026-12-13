@@ -19,12 +19,15 @@ public sealed class ControlPlaneClient(HttpClient http)
     }
 
     public Task<DeviceSession> EnrollAsync(string controlPlaneUrl, string code, string deviceName, string appVersion, string os, CancellationToken ct = default)
-        => PostAsync(controlPlaneUrl, "api/enroll", new { code, deviceName, appVersion, os }, ct);
+        => PostAsync<DeviceSession>(controlPlaneUrl, "api/enroll", new { code, deviceName, appVersion, os }, ct);
 
     public Task<DeviceSession> RefreshAsync(DeviceIdentity identity, string appVersion, string os, CancellationToken ct = default)
-        => PostAsync(identity.ControlPlaneUrl, "api/device/token", new { identity.DeviceId, identity.DeviceSecret, appVersion, os }, ct);
+        => PostAsync<DeviceSession>(identity.ControlPlaneUrl, "api/device/token", new { identity.DeviceId, identity.DeviceSecret, appVersion, os }, ct);
 
-    private async Task<DeviceSession> PostAsync(string controlPlaneUrl, string path, object body, CancellationToken ct)
+    public Task<ServiceTokenSession> RefreshServiceTokenAsync(ServiceIdentity identity, CancellationToken ct = default)
+        => PostAsync<ServiceTokenSession>(identity.ControlPlaneUrl, "api/service/token", new { identity.ServiceId, identity.ServiceSecret }, ct);
+
+    private async Task<T> PostAsync<T>(string controlPlaneUrl, string path, object body, CancellationToken ct)
     {
         var baseUrl = NormalizeUrl(controlPlaneUrl)
             ?? throw new ControlPlaneException("Enter the control plane address as an http:// or https:// URL.", ControlPlaneFailure.Unreachable);
@@ -47,7 +50,7 @@ public sealed class ControlPlaneClient(HttpClient http)
         {
             if (response.IsSuccessStatusCode)
             {
-                return await response.Content.ReadFromJsonAsync<DeviceSession>(Json, ct)
+                return await response.Content.ReadFromJsonAsync<T>(Json, ct)
                     ?? throw new ControlPlaneException("The control plane returned an empty response.", ControlPlaneFailure.Unexpected);
             }
 
@@ -56,8 +59,8 @@ public sealed class ControlPlaneClient(HttpClient http)
             {
                 HttpStatusCode.BadRequest => new ControlPlaneException(detail ?? "The request was rejected.", ControlPlaneFailure.Rejected),
                 HttpStatusCode.Conflict => new ControlPlaneException(detail ?? "The tenant's device limit has been reached.", ControlPlaneFailure.DeviceLimitReached),
-                HttpStatusCode.Unauthorized => new ControlPlaneException(detail ?? "This device is not recognised.", ControlPlaneFailure.BadCredentials),
-                HttpStatusCode.Forbidden => new ControlPlaneException(detail ?? "This device has been revoked.", ControlPlaneFailure.Revoked),
+                HttpStatusCode.Unauthorized => new ControlPlaneException(detail ?? "This credential is not recognised.", ControlPlaneFailure.BadCredentials),
+                HttpStatusCode.Forbidden => new ControlPlaneException(detail ?? "This credential has been revoked.", ControlPlaneFailure.Revoked),
                 HttpStatusCode.TooManyRequests => new ControlPlaneException("Too many attempts. Wait a minute and try again.", ControlPlaneFailure.Rejected),
                 _ => new ControlPlaneException($"The control plane answered {(int)response.StatusCode} {response.ReasonPhrase}.", ControlPlaneFailure.Unexpected)
             };

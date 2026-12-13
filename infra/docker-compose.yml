@@ -66,6 +66,13 @@ services:
       ConnectionStrings__Postgres: "Host=postgres;Database=knovara;Username=knovara;Password=${POSTGRES_PASSWORD:-knovara_dev_password};GSS Encryption Mode=Disable"
       RabbitMq__Host: "rabbitmq"
       ModelService__BaseUrl: "http://model-service:8000"
+      # Optional authentication (off by default). When enabled, configure either Authentication__JwksUrl
+      # (e.g. http://control-plane:8080/.well-known/jwks.json) or Authentication__PublicKey (PEM).
+      Authentication__Enabled: "${AUTHENTICATION_ENABLED:-false}"
+      Authentication__JwksUrl: "${AUTHENTICATION_JWKS_URL:-}"
+      Authentication__PublicKey: "${AUTHENTICATION_PUBLIC_KEY:-}"
+      Authentication__Issuer: "${AUTHENTICATION_ISSUER:-knovara-control-plane}"
+      Authentication__Audience: "${AUTHENTICATION_AUDIENCE:-knovara-api}"
       ASPNETCORE_URLS: "http://+:8080"
     ports:
       - "${API_HOST_PORT:-5000}:8080"
@@ -83,6 +90,10 @@ services:
     environment:
       RABBITMQ_URL: "amqp://guest:guest@rabbitmq:5672/"
       KNOVARA_API_BASE_URL: "${KNOVARA_API_BASE_URL:-http://api:8080}"
+      KNOVARA_CONTROL_PLANE_URL: "${KNOVARA_CONTROL_PLANE_URL:-}"
+      KNOVARA_WORKER_ID: "${KNOVARA_WORKER_ID:-}"
+      KNOVARA_WORKER_SECRET: "${KNOVARA_WORKER_SECRET:-}"
+      KNOVARA_WORKER_JWT: "${KNOVARA_WORKER_JWT:-}"
       SOURCE_ROOT: "/sources"
     volumes:
       - sources:/sources:ro
@@ -94,11 +105,11 @@ services:
       rabbitmq:
         condition: service_healthy
 
-  # The SaaS control plane: accounts, tenants, desktop enrollment and installer downloads.
+  # The SaaS control plane: accounts, tenants, desktop enrollment, service credentials and installer downloads.
   # Not started by default; run it with:  docker compose --profile saas up -d control-plane
-  # It needs TOKEN_SIGNING_KEY (32+ bytes, the SAME value as the API's Authentication__SigningKey) and, on first
-  # start, CONTROL_PLANE_ADMIN_EMAIL / CONTROL_PLANE_ADMIN_PASSWORD to create the first operator account.
-  # Put it behind HTTPS before exposing it: it sets a sign-in cookie and hands out credentials.
+  # It needs Tokens__PrivateKey (PEM ECDSA P-256 or RSA 2048+; public keys are published at /.well-known/jwks.json)
+  # or legacy TOKEN_SIGNING_KEY (32+ bytes) and, on first start, CONTROL_PLANE_ADMIN_EMAIL / CONTROL_PLANE_ADMIN_PASSWORD
+  # to create the first operator account. Put it behind HTTPS before exposing it: it sets a sign-in cookie and hands out credentials.
   control-plane:
     profiles: ["saas"]
     build:
@@ -106,6 +117,7 @@ services:
       dockerfile: src/Knovara.ControlPlane/Dockerfile
     environment:
       ConnectionStrings__Postgres: "Host=postgres;Database=knovara;Username=knovara;Password=${POSTGRES_PASSWORD:-knovara_dev_password};GSS Encryption Mode=Disable"
+      Tokens__PrivateKey: "${TOKEN_PRIVATE_KEY:-}"
       Tokens__SigningKey: "${TOKEN_SIGNING_KEY:-}"
       Tokens__Issuer: "knovara-control-plane"
       Tokens__Audience: "knovara-api"
@@ -113,6 +125,13 @@ services:
       DataPlane__BaseUrl: "${DATA_PLANE_PUBLIC_URL:-http://localhost:5000}"
       Bootstrap__AdminEmail: "${CONTROL_PLANE_ADMIN_EMAIL:-}"
       Bootstrap__AdminPassword: "${CONTROL_PLANE_ADMIN_PASSWORD:-}"
+      # Optional authentication (off by default). When enabled, configure either Authentication__JwksUrl
+      # (e.g. http://control-plane:8080/.well-known/jwks.json) or Authentication__PublicKey (PEM).
+      Authentication__Enabled: "${AUTHENTICATION_ENABLED:-false}"
+      Authentication__JwksUrl: "${AUTHENTICATION_JWKS_URL:-}"
+      Authentication__PublicKey: "${AUTHENTICATION_PUBLIC_KEY:-}"
+      Authentication__Issuer: "${AUTHENTICATION_ISSUER:-knovara-control-plane}"
+      Authentication__Audience: "${AUTHENTICATION_AUDIENCE:-knovara-api}"
       ASPNETCORE_URLS: "http://+:8080"
     ports:
       - "${CONTROL_PLANE_HOST_PORT:-5400}:8080"

@@ -25,8 +25,10 @@ import os
 import re
 import socket
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urljoin, urlparse
 
@@ -43,6 +45,10 @@ logger = logging.getLogger("document-processing-worker")
 
 RABBITMQ_URL = os.environ.get("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/")
 API_BASE_URL = os.environ.get("KNOVARA_API_BASE_URL", "http://localhost:5000")
+CONTROL_PLANE_URL = os.environ.get("KNOVARA_CONTROL_PLANE_URL", "").strip().rstrip("/")
+WORKER_ID = os.environ.get("KNOVARA_WORKER_ID", "").strip()
+WORKER_SECRET = os.environ.get("KNOVARA_WORKER_SECRET", "")
+WORKER_JWT = os.environ.get("KNOVARA_WORKER_JWT", "").strip()
 QUEUE_NAME = os.environ.get("INGESTION_QUEUE", "ingestion.requests")
 SOURCE_ROOT = Path(os.environ.get("SOURCE_ROOT", "/sources"))
 MAX_SOURCE_BYTES = int(os.environ.get("MAX_SOURCE_BYTES", str(50 * 1024 * 1024)))
@@ -473,21 +479,126 @@ def split_table(markdown: str, limit: int) -> list[str]:
 
 # --------------------------------------------------------------------------- API
 
+class WorkerTokenProvider:
+    """Acquires and refreshes a worker JWT from the control plane, or serves a static worker JWT."""
+
+    REFRESH_MARGIN_SECONDS = 60
+
+    def __init__(
+        self,
+        control_plane_url: str | None = None,
+        worker_id: str | None = None,
+        worker_secret: str | None = None,
+        static_jwt: str | None = None,
+        client: httpx.Client | None = None,
+    ):
+        self._cp_url = (control_plane_url or "").strip().rstrip("/")
+        self._worker_id = (worker_id or "").strip()
+        self._worker_secret = worker_secret or ""
+        self._static_jwt = (static_jwt or "").strip() or None
+        self._client = client
+        self._lock = threading.Lock()
+        self._token: str | None = None
+        self._expires_at: float = 0.0
+
+    @property
+    def can_refresh(self) -> bool:
+        return bool(self._cp_url and self._worker_id and self._worker_secret)
+
+    @property
+    def is_configured(self) -> bool:
+        return self.can_refresh or self._static_jwt is not None
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._token = None
+            self._expires_at = 0.0
+
+    def get_token(self) -> str | None:
+        if not self.can_refresh:
+            return self._static_jwt
+
+        with self._lock:
+            if self._token and time.monotonic() < self._expires_at - self.REFRESH_MARGIN_SECONDS:
+                return self._token
+            return self._refresh_locked()
+
+    def _refresh_locked(self) -> str:
+        url = f"{self._cp_url}/api/service/token"
+        payload = {"serviceId": self._worker_id, "serviceSecret": self._worker_secret}
+        try:
+            if self._client is not None:
+                response = self._client.post(url, json=payload)
+            else:
+                with httpx.Client(timeout=30) as client:
+                    response = client.post(url, json=payload)
+        except httpx.TransportError as exc:
+            raise ApiUnavailable(f"POST {url}: {exc}") from exc
+
+        if response.status_code >= 500:
+            raise ApiUnavailable(f"POST {url} returned {response.status_code}")
+        response.raise_for_status()
+
+        data = response.json()
+        token = data["accessToken"]
+        expires_at = datetime.fromisoformat(data["expiresAt"].replace("Z", "+00:00"))
+        remaining = max(0.0, (expires_at - datetime.now(timezone.utc)).total_seconds())
+        self._token = token
+        self._expires_at = time.monotonic() + remaining
+        return token
+
+
+_default_token_provider: WorkerTokenProvider | None = None
+
+
+def get_default_token_provider() -> WorkerTokenProvider:
+    global _default_token_provider
+    if _default_token_provider is None:
+        _default_token_provider = WorkerTokenProvider(
+            control_plane_url=CONTROL_PLANE_URL,
+            worker_id=WORKER_ID,
+            worker_secret=WORKER_SECRET,
+            static_jwt=WORKER_JWT,
+        )
+    return _default_token_provider
+
+
 class Api:
-    def __init__(self, tenant_id: str):
-        self._client = httpx.Client(base_url=API_BASE_URL, timeout=120, headers={"X-Tenant-Id": tenant_id})
+    def __init__(self, tenant_id: str, token_provider: WorkerTokenProvider | None = None, client: httpx.Client | None = None):
+        self._tokens = token_provider if token_provider is not None else get_default_token_provider()
+        self._owns_client = client is None
+        self._client = client if client is not None else httpx.Client(
+            base_url=API_BASE_URL, timeout=120, headers={"X-Tenant-Id": tenant_id}
+        )
+        if client is not None:
+            self._client.headers["X-Tenant-Id"] = tenant_id
 
     def __enter__(self) -> "Api":
         return self
 
     def __exit__(self, *_exc) -> None:
-        self._client.close()
+        if self._owns_client:
+            self._client.close()
+
+    def _auth_headers(self) -> dict[str, str]:
+        token = self._tokens.get_token()
+        return {"Authorization": f"Bearer {token}"} if token else {}
+
+    def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
+        for attempt in range(2):
+            headers = self._auth_headers()
+            try:
+                response = self._client.request(method, path, headers=headers, **kwargs)
+            except httpx.TransportError as exc:
+                raise ApiUnavailable(f"{method} {path}: {exc}") from exc
+            if response.status_code == 401 and attempt == 0 and self._tokens.can_refresh:
+                self._tokens.invalidate()
+                continue
+            return response
+        return response
 
     def _post(self, path: str, body: dict) -> httpx.Response:
-        try:
-            response = self._client.post(path, json=body)
-        except httpx.TransportError as exc:
-            raise ApiUnavailable(f"POST {path}: {exc}") from exc
+        response = self._request("POST", path, json=body)
         if response.status_code >= 500:
             raise ApiUnavailable(f"POST {path} returned {response.status_code}")
         response.raise_for_status()
@@ -504,10 +615,7 @@ class Api:
 
     def download_upload(self, resource_id: str) -> bytes:
         """The bytes of a document uploaded through POST /api/resources/upload."""
-        try:
-            response = self._client.get(f"/api/resources/{resource_id}/content")
-        except httpx.TransportError as exc:
-            raise ApiUnavailable(f"GET content of {resource_id}: {exc}") from exc
+        response = self._request("GET", f"/api/resources/{resource_id}/content")
         if response.status_code == 404:
             raise SourceError("the uploaded content is no longer stored (the resource was deleted or never uploaded)")
         if response.status_code >= 500:
@@ -586,7 +694,13 @@ def main() -> None:
         channel.queue_declare(queue=QUEUE_NAME, durable=True)
         channel.basic_qos(prefetch_count=1)
         channel.basic_consume(queue=QUEUE_NAME, on_message_callback=functools.partial(handle_message, converter))
-        logger.info("listening on '%s', API at %s, sources at %s", QUEUE_NAME, API_BASE_URL, SOURCE_ROOT)
+        logger.info(
+            "listening on '%s', API at %s, sources at %s, auth=%s",
+            QUEUE_NAME,
+            API_BASE_URL,
+            SOURCE_ROOT,
+            "control-plane" if get_default_token_provider().can_refresh else ("static-jwt" if WORKER_JWT else "off"),
+        )
         try:
             channel.start_consuming()
         except pika.exceptions.ConnectionClosedByBroker:

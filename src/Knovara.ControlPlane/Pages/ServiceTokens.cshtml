@@ -1,0 +1,191 @@
+@page
+@inject IControlPlaneStore Store
+@inject ServiceCredentialService ServiceCredentials
+@inject TokenOptions Tokens
+@{
+    ViewData["Title"] = IsWorkerView ? "Worker credentials" : "Service tokens";
+}
+
+@if (Loaded)
+{
+    <h1>@(IsWorkerView ? "Worker credentials" : "Service tokens")</h1>
+    @if (IsWorkerView)
+    {
+        <p class="sub">Platform-wide credentials for document-processing workers (<span class="mono">role=worker</span>; limited to ingestion callbacks).</p>
+    }
+    else
+    {
+        <p class="sub"><span class="mono">@TenantInfo!.TenantId</span> · @TenantInfo.Name · For <span class="mono">knovara</span> CLI and <span class="mono">knovara-mcp</span></p>
+    }
+
+    @if (TempData["NewSecret"] is string secret && TempData["NewId"] is string newId)
+    {
+        <div class="card">
+            <strong>New @(IsWorkerView ? "worker credential" : "service credential")</strong>
+            <div class="mono" style="margin-top:6px">
+                @(IsWorkerView ? "KNOVARA_WORKER_ID" : "KNOVARA_SERVICE_ID")=<span class="secret">@newId</span>
+            </div>
+            <div class="mono" style="margin-top:4px">
+                @(IsWorkerView ? "KNOVARA_WORKER_SECRET" : "KNOVARA_SERVICE_SECRET")=<span class="secret">@secret</span>
+            </div>
+            @if (TempData["NewJwt"] is string jwt)
+            {
+                <div class="mono" style="margin-top:6px">
+                    @(IsWorkerView ? "KNOVARA_WORKER_JWT" : "KNOVARA_JWT")=<span class="secret">@jwt</span>
+                </div>
+            }
+            <p class="muted" style="margin:6px 0 0">Copy these now: only a hash of the secret is stored, so it cannot be shown again.</p>
+        </div>
+    }
+    @if (Message is not null) { <div class="notice @(Failed ? "err" : "ok")">@Message</div> }
+
+    <h2>Create a @(IsWorkerView ? "worker credential" : "service token")</h2>
+    <form method="post" class="inline card" asp-page-handler="Create">
+        @if (!IsWorkerView)
+        {
+            <input type="hidden" name="tenant" value="@TenantInfo!.TenantId" />
+        }
+        else
+        {
+            <input type="hidden" name="kind" value="worker" />
+        }
+        <label>Name <input name="name" placeholder="@(IsWorkerView ? "docling-worker-1" : "claude-mcp")" required maxlength="80" /></label>
+        <label>Static JWT (optional)
+            <select name="staticJwtDays">
+                <option value="0">None (exchange secret via /api/service/token)</option>
+                <option value="7">7 days</option>
+                <option value="30">30 days</option>
+                <option value="@Tokens.MaxStaticServiceTokenDays">@Tokens.MaxStaticServiceTokenDays days</option>
+            </select>
+        </label>
+        <button class="primary" type="submit">Create</button>
+    </form>
+
+    <table>
+        <thead><tr><th>Name</th><th>Status</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+        <tbody>
+        @foreach (var c in Credentials)
+        {
+            <tr>
+                <td>@c.Name<div class="mono muted">@c.CredentialId</div></td>
+                <td><span class="pill @(c.Status == DeviceStatus.Active ? "ok" : "bad")">@c.Status</span></td>
+                <td>@c.CreatedAt.ToString("yyyy-MM-dd HH:mm") UTC<div class="muted">by @c.CreatedBy</div></td>
+                <td>@(c.LastUsedAt is { } lu ? lu.ToString("yyyy-MM-dd HH:mm") + " UTC" : "never")</td>
+                <td>
+                    @if (c.Status == DeviceStatus.Active)
+                    {
+                        <form method="post" asp-page-handler="Revoke" onsubmit="return confirm('Revoke this credential? New token exchanges will fail immediately.');">
+                            @if (!IsWorkerView) { <input type="hidden" name="tenant" value="@TenantInfo!.TenantId" /> }
+                            else { <input type="hidden" name="kind" value="worker" /> }
+                            <input type="hidden" name="credentialId" value="@c.CredentialId" />
+                            <button class="danger" type="submit">Revoke</button>
+                        </form>
+                    }
+                    else
+                    {
+                        <form method="post" asp-page-handler="Restore">
+                            @if (!IsWorkerView) { <input type="hidden" name="tenant" value="@TenantInfo!.TenantId" /> }
+                            else { <input type="hidden" name="kind" value="worker" /> }
+                            <input type="hidden" name="credentialId" value="@c.CredentialId" />
+                            <button type="submit">Restore</button>
+                        </form>
+                    }
+                </td>
+            </tr>
+        }
+        @if (Credentials.Count == 0)
+        {
+            <tr><td colspan="5" class="empty">No @(IsWorkerView ? "worker credentials" : "service tokens") yet.</td></tr>
+        }
+        </tbody>
+    </table>
+}
+
+@functions {
+    [BindProperty(SupportsGet = true)] public string? Tenant { get; set; }
+    [BindProperty(SupportsGet = true)] public string? Kind { get; set; }
+    public bool IsWorkerView { get; set; }
+    public bool Loaded { get; set; }
+    public Tenant? TenantInfo { get; set; }
+    public IReadOnlyList<ServiceCredential> Credentials { get; set; } = [];
+    public string? Message { get; set; }
+    public bool Failed { get; set; }
+
+    public async Task<IActionResult> OnGetAsync()
+    {
+        Message = TempData["Msg"] as string;
+        Failed = TempData["Failed"] is true;
+        return await LoadAsync() ?? Page();
+    }
+
+    public async Task<IActionResult> OnPostCreateAsync(string? name, int staticJwtDays = 0)
+    {
+        if (await LoadAsync() is { } denied) return denied;
+        var me = Principal.From(User)!;
+        var kind = IsWorkerView ? ServiceCredentialKind.Worker : ServiceCredentialKind.Tenant;
+        var created = await ServiceCredentials.CreateAsync(
+            kind, IsWorkerView ? null : TenantInfo!.TenantId, name, me.Email,
+            staticJwtDays > 0 ? staticJwtDays : null, HttpContext.RequestAborted);
+
+        if (created is null)
+        {
+            TempData["Msg"] = "A valid credential name is required.";
+            TempData["Failed"] = true;
+        }
+        else
+        {
+            TempData["NewId"] = created.CredentialId;
+            TempData["NewSecret"] = created.Secret;
+            if (created.StaticJwt is not null) TempData["NewJwt"] = created.StaticJwt.AccessToken;
+        }
+
+        return RedirectToPage(IsWorkerView ? new { kind = "worker" } : new { tenant = TenantInfo!.TenantId });
+    }
+
+    public async Task<IActionResult> OnPostRevokeAsync(string? credentialId)
+        => await ChangeAsync(credentialId, DeviceStatus.Revoked, "Revoked");
+
+    public async Task<IActionResult> OnPostRestoreAsync(string? credentialId)
+        => await ChangeAsync(credentialId, DeviceStatus.Active, "Restored");
+
+    private async Task<IActionResult> ChangeAsync(string? credentialId, string status, string verb)
+    {
+        if (await LoadAsync() is { } denied) return denied;
+        var kind = IsWorkerView ? ServiceCredentialKind.Worker : ServiceCredentialKind.Tenant;
+        var tenantId = IsWorkerView ? null : TenantInfo!.TenantId;
+        if (string.IsNullOrWhiteSpace(credentialId)
+            || !await Store.SetServiceCredentialStatusAsync(kind, tenantId, credentialId, status, HttpContext.RequestAborted))
+        {
+            return NotFound();
+        }
+
+        TempData["Msg"] = $"{verb} credential {credentialId}.";
+        return RedirectToPage(IsWorkerView ? new { kind = "worker" } : new { tenant = TenantInfo!.TenantId });
+    }
+
+    private async Task<IActionResult?> LoadAsync()
+    {
+        var me = Principal.From(User)!;
+        IsWorkerView = string.Equals(Kind, ServiceCredentialKind.Worker, StringComparison.OrdinalIgnoreCase);
+
+        if (IsWorkerView)
+        {
+            if (!me.IsPlatform) return NotFound();
+            Credentials = await Store.ListServiceCredentialsAsync(ServiceCredentialKind.Worker, null, HttpContext.RequestAborted);
+            Loaded = true;
+            return null;
+        }
+
+        if (!TenantScope.TryResolve(me, Tenant, out var tenantId))
+        {
+            return me.IsPlatform ? Redirect("/Tenants") : NotFound();
+        }
+
+        TenantInfo = await Store.GetTenantAsync(tenantId, HttpContext.RequestAborted);
+        if (TenantInfo is null) return NotFound();
+
+        Credentials = await Store.ListServiceCredentialsAsync(ServiceCredentialKind.Tenant, tenantId, HttpContext.RequestAborted);
+        Loaded = true;
+        return null;
+    }
+}
