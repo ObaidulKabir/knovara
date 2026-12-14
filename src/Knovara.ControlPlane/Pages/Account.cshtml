@@ -2,13 +2,14 @@
 @using Microsoft.AspNetCore.Authentication
 @using Microsoft.AspNetCore.Authentication.Cookies
 @inject AccountService Accounts
+@inject AuthorityOptions Authority
 @{
     ViewData["Title"] = "Account";
     var me = Principal.From(User)!;
 }
 
 <h1>Account</h1>
-<p class="sub">@me.Email · @(me.IsPlatform ? "platform administrator" : $"administrator of {me.TenantId}")</p>
+<p class="sub">@me.Email · @(me.IsOperator ? $"deployment operator ({Authority.TenantId})" : $"administrator of {me.TenantId}")</p>
 
 @if (Message is not null) { <div class="notice @(Failed ? "err" : "ok")">@Message</div> }
 

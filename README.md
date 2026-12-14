@@ -320,16 +320,18 @@ and are created at startup). The retrieval API never depends on it: a customer's
 a tenant is removed from the control plane.
 
 ```
- operator / tenant admin ──▶ dashboard ── creates tenants, enrollment codes; revokes devices; publishes installers
+ operator / domain admin ──▶ dashboard ── manages this domain, enrollment codes; revokes devices; publishes installers
                                 │
  desktop app ──(code)──▶ POST /api/enroll ──▶ device id + secret   (secret stored DPAPI-protected on the PC)
- desktop app ──(secret)─▶ POST /api/device/token ──▶ 15-minute JWT carrying the tenant
+ desktop app ──(secret)─▶ POST /api/device/token ──▶ 15-minute JWT carrying the domain's tenant id
  desktop app ──(JWT)───▶ Knovara.Api    (validates the JWT; the tenant comes only from the token)
 ```
 
-**Roles.** A *platform* account (the operator of this deployment) manages its tenants, accounts and installer releases. A
-*tenant* account administers only its own tenant's devices and enrollment codes; every dashboard action is scoped by the
-signed-in account, never by a tenant id in the request, so a tampered link or form cannot reach another tenant.
+**Roles.** Each instance administers **one customer authority domain** configured by `Authority:TenantId`
+(default `default`) and `Authority:DisplayName`. A *deployment operator* manages this domain's accounts,
+devices, enrollment codes and installer releases. A *domain administrator* manages devices and enrollment
+codes for this same domain. Every dashboard action and enrollment endpoint is pinned to the deployment's
+configured domain, so one instance cannot administer another customer's domain.
 Sign-in uses local accounts (salted PBKDF2 hashes, 12+ character passwords, lockout for 15 minutes after 5 failures).
 
 **Enrollment.** An admin creates a one-time (or limited-use) code on the Enrollment codes page: tenant, validity
@@ -348,9 +350,11 @@ its current token expires, at most `Tokens:LifetimeMinutes` (default 15). It is 
 $key = [Convert]::ToBase64String((1..48 | ForEach-Object { Get-Random -Maximum 256 }) -as [byte[]])
 
 # control plane (Postgres must be running; see "Run locally")
+$env:Authority__TenantId = "acme"                            # single customer authority domain for this instance
+$env:Authority__DisplayName = "Acme Corp"
 $env:Tokens__SigningKey = $key
 $env:DataPlane__BaseUrl = "http://localhost:5299"          # where enrolled desktops are told to send requests
-$env:Bootstrap__AdminEmail = "you@example.com"             # first platform account; only used when none exist
+$env:Bootstrap__AdminEmail = "you@example.com"             # first deployment operator; only used when none exist
 $env:Bootstrap__AdminPassword = "<12+ characters>"
 dotnet run --project src/Knovara.ControlPlane --urls http://localhost:5400
 
@@ -362,8 +366,9 @@ $env:Authentication__Audience = "knovara-api"
 dotnet run --project src/Knovara.Api
 ```
 
-Open `http://localhost:5400`, sign in, create a tenant, then create an enrollment code for it. With Docker:
-`docker compose -f infra/docker-compose.yml --profile saas up -d control-plane` (set `TOKEN_SIGNING_KEY`,
+Open `http://localhost:5400`, sign in, and create an enrollment code for your domain (or add domain administrators
+under **Domain**). With Docker:
+`docker compose -f infra/docker-compose.yml --profile saas up -d control-plane` (set `AUTHORITY_TENANT_ID`, `TOKEN_SIGNING_KEY`,
 `CONTROL_PLANE_ADMIN_EMAIL`, `CONTROL_PLANE_ADMIN_PASSWORD`). Remove the bootstrap settings after the first start.
 `Tokens:SigningKey` is required and checked at startup; the dashboard cookie is `Secure` whenever the request is
 HTTPS, so **serve it over HTTPS (a reverse proxy is enough) before exposing it**.
@@ -418,10 +423,10 @@ Knovara is consumed first by agents (MCP, the CLI, a localhost API), not by sign
 
 ### Direction
 
-This control plane was built before the local runtime, as a multi-tenant service. The architecture decision recorded in
-`system_architecture.md` ("ADR-001") reshapes it as one customer's authority domain per instance (run by the customer or hosted
-for them), with enrollment optional: Knovara itself is meant to run fully locally without any account. Treat the multi-tenant
-operator model described here as the current behaviour, not the destination.
+Following `system_architecture.md` ("ADR-001"), this control plane operates as **one customer's authority domain per
+instance** (run by the customer or hosted for them), with enrollment optional: Knovara itself runs fully locally
+without any account. Multi-customer operator orchestration and enterprise governance belong to separate proprietary
+modules outside this repository.
 
 Licensing direction (decided, see `business_architecture.md`): this authority-domain code is part of the open core and is released under Apache-2.0 (see `LICENSE`).
 SSO/SCIM, audit retention, the policy engine, federation management and the multi-customer operator layer will be separate, proprietary modules that attach to it;

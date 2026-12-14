@@ -1,3 +1,4 @@
+@inject AuthorityOptions Authority
 @{
     var me = Principal.From(User);
 }
@@ -24,13 +25,14 @@
     {
         <nav>
             <a href="/">Overview</a>
-            @if (me.IsPlatform) { <a href="/Tenants">Tenants</a> }
-            else { <a href="/Devices">Devices</a><a href="/Codes">Enrollment codes</a> }
+            <a href="/Devices">Devices</a>
+            <a href="/Codes">Enrollment codes</a>
+            @if (me.IsOperator) { <a href="/Domain">Domain</a> }
             <a href="/Downloads">Downloads</a>
         </nav>
         <div class="who">
             <a href="/Account" title="Account settings">@me.Email</a>
-            <span class="pill">@(me.IsPlatform ? "platform" : me.TenantId)</span>
+            <span class="pill">@Authority.TenantId</span>
             <form method="post" asp-page="/Account" asp-page-handler="Logout"><button class="link" type="submit">Sign out</button></form>
         </div>
     }
@@ -38,6 +40,6 @@
 <main>
     @RenderBody()
 </main>
-<footer>Knovara · self-hosted control plane</footer>
+<footer>Knovara · authority domain (@Authority.TenantId)</footer>
 </body>
 </html>

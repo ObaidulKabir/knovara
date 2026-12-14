@@ -51,7 +51,38 @@ public sealed class ReleaseOptions
 
 public sealed class BootstrapOptions
 {
-    /// <summary>Creates the first platform account when the database has none. Supply from the environment; remove afterwards.</summary>
+    /// <summary>Creates the first deployment operator account when the database has none. Supply from the environment; remove afterwards.</summary>
     public string? AdminEmail { get; init; }
     public string? AdminPassword { get; init; }
+}
+
+/// <summary>
+/// Configures the single customer authority domain this control-plane deployment administers (ADR-001).
+/// One instance never creates or administers another customer's domain.
+/// </summary>
+public sealed class AuthorityOptions
+{
+    public const string DefaultTenantId = "default";
+    public const string DefaultDisplayName = "Knovara";
+
+    public string TenantId { get; init; } = DefaultTenantId;
+    public string DisplayName { get; init; } = DefaultDisplayName;
+    public int? DeviceLimit { get; init; }
+
+    public void Validate()
+    {
+        if (!TenantScope.IsValidTenantId(TenantId))
+        {
+            throw new InvalidOperationException(
+                $"Authority:TenantId ('{TenantId}') must be 2-63 lowercase letters, digits, '-' or '_'.");
+        }
+        if (string.IsNullOrWhiteSpace(DisplayName) || DisplayName.Trim().Length > 100)
+        {
+            throw new InvalidOperationException("Authority:DisplayName must be 1-100 characters.");
+        }
+        if (DeviceLimit is <= 0)
+        {
+            throw new InvalidOperationException("Authority:DeviceLimit must be positive when set.");
+        }
+    }
 }

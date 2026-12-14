@@ -1,6 +1,7 @@
 @page
 @inject IControlPlaneStore Store
 @inject TimeProvider Clock
+@inject AuthorityOptions Authority
 @{
     ViewData["Title"] = "Enrollment codes";
     var now = Clock.GetUtcNow().UtcDateTime;
@@ -10,7 +11,7 @@
 @if (TenantInfo is not null)
 {
     <h1>Enrollment codes</h1>
-    <p class="sub"><span class="mono">@TenantInfo.TenantId</span> · @TenantInfo.Name · <a href="/Devices?tenant=@TenantInfo.TenantId">Devices</a></p>
+    <p class="sub"><span class="mono">@TenantInfo.TenantId</span> · @TenantInfo.Name · <a href="/Devices">Devices</a></p>
 
     @if (fresh is not null)
     {
@@ -92,7 +93,7 @@
 
         // Post/redirect/get, carrying the code in TempData so a refresh cannot create a second one.
         TempData["NewCode"] = code;
-        return RedirectToPage(new { tenant = TenantInfo.TenantId });
+        return RedirectToPage();
     }
 
     public async Task<IActionResult> OnPostRevokeAsync(string? codeId)
@@ -101,7 +102,7 @@
         if (string.IsNullOrWhiteSpace(codeId) || !await Store.RevokeCodeAsync(TenantInfo!.TenantId, codeId, HttpContext.RequestAborted)) return NotFound();
 
         TempData["Msg"] = "Code revoked.";
-        return RedirectToPage(new { tenant = TenantInfo.TenantId });
+        return RedirectToPage();
     }
 
     private async Task<IActionResult> ReloadAsync() => await LoadAsync() ?? Page();
@@ -110,7 +111,7 @@
     private async Task<IActionResult?> LoadAsync()
     {
         var me = Principal.From(User)!;
-        if (!TenantScope.TryResolve(me, Tenant, out var tenantId)) return me.IsPlatform ? Redirect("/Tenants") : NotFound();
+        if (!TenantScope.TryResolve(me, Tenant, Authority.TenantId, out var tenantId)) return NotFound();
 
         TenantInfo = await Store.GetTenantAsync(tenantId, HttpContext.RequestAborted);
         if (TenantInfo is null) return NotFound();

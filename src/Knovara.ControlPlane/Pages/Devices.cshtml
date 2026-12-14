@@ -1,5 +1,6 @@
 @page
 @inject IControlPlaneStore Store
+@inject AuthorityOptions Authority
 @{
     ViewData["Title"] = "Devices";
 }
@@ -10,7 +11,7 @@
     <p class="sub">
         <span class="mono">@TenantInfo.TenantId</span> · @TenantInfo.Name ·
         @TenantInfo.ActiveDevices@(TenantInfo.DeviceLimit is { } l ? $" of {l}" : "") active
-        · <a href="/Codes?tenant=@TenantInfo.TenantId">Create an enrollment code</a>
+        · <a href="/Codes">Create an enrollment code</a>
     </p>
 
     @if (Message is not null) { <div class="notice ok">@Message</div> }
@@ -79,14 +80,14 @@
         }
 
         TempData["Msg"] = $"{verb} device {deviceId}.";
-        return RedirectToPage(new { tenant = TenantInfo.TenantId });
+        return RedirectToPage();
     }
 
     /// <returns>null when loaded; otherwise the response to send instead.</returns>
     private async Task<IActionResult?> LoadAsync()
     {
         var me = Principal.From(User)!;
-        if (!TenantScope.TryResolve(me, Tenant, out var tenantId)) return me.IsPlatform ? Redirect("/Tenants") : NotFound();
+        if (!TenantScope.TryResolve(me, Tenant, Authority.TenantId, out var tenantId)) return NotFound();
 
         TenantInfo = await Store.GetTenantAsync(tenantId, HttpContext.RequestAborted);
         if (TenantInfo is null) return NotFound();

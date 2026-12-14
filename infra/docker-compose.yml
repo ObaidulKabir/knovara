@@ -106,6 +106,8 @@ services:
       dockerfile: src/Knovara.ControlPlane/Dockerfile
     environment:
       ConnectionStrings__Postgres: "Host=postgres;Database=knovara;Username=knovara;Password=${POSTGRES_PASSWORD:-knovara_dev_password};GSS Encryption Mode=Disable"
+      Authority__TenantId: "${AUTHORITY_TENANT_ID:-default}"
+      Authority__DisplayName: "${AUTHORITY_DISPLAY_NAME:-Knovara}"
       Tokens__SigningKey: "${TOKEN_SIGNING_KEY:-}"
       Tokens__Issuer: "knovara-control-plane"
       Tokens__Audience: "knovara-api"

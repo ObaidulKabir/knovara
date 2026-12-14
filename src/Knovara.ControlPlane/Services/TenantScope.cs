@@ -11,6 +11,7 @@ public sealed record Principal(string AccountId, string Email, string Role, stri
     public const string TenantClaim = "tenant";
 
     public bool IsPlatform => Role == Roles.Platform;
+    public bool IsOperator => IsPlatform;
 
     public static Principal? From(ClaimsPrincipal user)
     {
@@ -24,23 +25,33 @@ public sealed record Principal(string AccountId, string Email, string Role, stri
 public static partial class TenantScope
 {
     /// <summary>
-    /// Which tenant a dashboard request may act on. A tenant admin is pinned to their own tenant whatever the
-    /// request names; only a platform operator may pick another, and must name one. Every tenant-scoped page and
-    /// action goes through this, so a tampered query string or form field cannot reach another tenant's devices.
+    /// Resolves the single authority domain this deployment administers. Neither an administrator nor the
+    /// deployment operator can switch to or administer another customer's domain via query string or form input,
+    /// and an account belonging to a different domain is refused.
     /// </summary>
-    public static bool TryResolve(Principal principal, string? requested, out string tenantId)
+    public static bool TryResolve(Principal principal, string? requested, string authorityDomainId, out string tenantId)
     {
         tenantId = "";
-        if (principal.IsPlatform)
+        if (!IsValidTenantId(authorityDomainId)) return false;
+
+        if (!principal.IsOperator)
         {
-            if (string.IsNullOrWhiteSpace(requested)) return false;
-            tenantId = requested;
-            return true;
+            if (principal.TenantId is null || !string.Equals(principal.TenantId, authorityDomainId, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+        else if (principal.TenantId is not null && !string.Equals(principal.TenantId, authorityDomainId, StringComparison.Ordinal))
+        {
+            return false;
         }
 
-        if (principal.TenantId is null) return false;
-        if (!string.IsNullOrWhiteSpace(requested) && requested != principal.TenantId) return false;
-        tenantId = principal.TenantId;
+        if (!string.IsNullOrWhiteSpace(requested) && !string.Equals(requested, authorityDomainId, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        tenantId = authorityDomainId;
         return true;
     }
 

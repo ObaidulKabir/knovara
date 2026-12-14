@@ -126,25 +126,29 @@ public class DeviceTokenIssuerTests
 
 public class TenantScopeTests
 {
-    private static Principal Platform => new("a1", "ops@x.io", Roles.Platform, null);
+    private static Principal Operator => new("a1", "ops@x.io", Roles.Platform, null);
     private static Principal AcmeAdmin => new("a2", "admin@acme.io", Roles.Tenant, "acme");
+    private static Principal GlobexAdmin => new("a3", "admin@globex.io", Roles.Tenant, "globex");
 
     [Fact]
-    public void TenantAdmin_IsPinnedToTheirOwnTenant_WhateverTheRequestNames()
+    public void TenantAdmin_IsPinnedToDeploymentsDomain_AndOtherDomainAdminIsRefused()
     {
-        Assert.True(TenantScope.TryResolve(AcmeAdmin, null, out var own));
+        Assert.True(TenantScope.TryResolve(AcmeAdmin, null, "acme", out var own));
         Assert.Equal("acme", own);
-        Assert.True(TenantScope.TryResolve(AcmeAdmin, "acme", out _));
-        Assert.False(TenantScope.TryResolve(AcmeAdmin, "globex", out _));
+        Assert.True(TenantScope.TryResolve(AcmeAdmin, "acme", "acme", out _));
+        Assert.False(TenantScope.TryResolve(AcmeAdmin, "globex", "acme", out _));
+        Assert.False(TenantScope.TryResolve(GlobexAdmin, null, "acme", out _));
+        Assert.False(TenantScope.TryResolve(GlobexAdmin, "globex", "acme", out _));
     }
 
     [Fact]
-    public void Platform_MustNameATenant_AndMayPickAny()
+    public void Operator_IsPinnedToDeploymentsSingleDomain_AndCannotSwitchToAnother()
     {
-        Assert.False(TenantScope.TryResolve(Platform, null, out _));
-        Assert.False(TenantScope.TryResolve(Platform, "  ", out _));
-        Assert.True(TenantScope.TryResolve(Platform, "globex", out var picked));
-        Assert.Equal("globex", picked);
+        Assert.True(TenantScope.TryResolve(Operator, null, "acme", out var domain));
+        Assert.Equal("acme", domain);
+        Assert.True(TenantScope.TryResolve(Operator, "acme", "acme", out _));
+        Assert.False(TenantScope.TryResolve(Operator, "globex", "acme", out _));
+        Assert.False(TenantScope.TryResolve(Operator, null, "Bad Id!", out _));
     }
 
     [Theory]
@@ -157,6 +161,18 @@ public class TenantScopeTests
     [InlineData("acme'; drop table", false)]
     [InlineData(null, false)]
     public void IsValidTenantId(string? id, bool expected) => Assert.Equal(expected, TenantScope.IsValidTenantId(id));
+
+    [Theory]
+    [InlineData("Bad Id!", "Acme", null)]
+    [InlineData("acme", "", null)]
+    [InlineData("acme", "Acme", 0)]
+    public void AuthorityOptions_Validate_RejectsInvalidDomainConfiguration(string tenantId, string displayName, int? limit)
+        => Assert.Throws<InvalidOperationException>(() => new AuthorityOptions
+        {
+            TenantId = tenantId,
+            DisplayName = displayName,
+            DeviceLimit = limit
+        }.Validate());
 
     [Fact]
     public void Principal_RoundTripsThroughClaims()
@@ -275,7 +291,9 @@ public class EnrollmentServiceTests
 
     private EnrollmentService Service => new(
         _store.Object, new DeviceTokenIssuer(new TokenOptions { SigningKey = Key }, _clock),
-        new DataPlaneOptions { BaseUrl = "http://api.test" }, _clock);
+        new DataPlaneOptions { BaseUrl = "http://api.test" },
+        new AuthorityOptions { TenantId = "acme", DisplayName = "Acme" },
+        _clock);
 
     [Fact]
     public async Task Enroll_Success_ReturnsTheSecretOnce_AndStoresOnlyItsHash()
@@ -376,6 +394,20 @@ public class EnrollmentServiceTests
     {
         Assert.Equal(SessionFailure.BadRequest, (await Service.RefreshAsync(new TokenRequest(null, "x", null, null))).Failure);
         Assert.Equal(SessionFailure.BadRequest, (await Service.RefreshAsync(new TokenRequest("dev1", "", null, null))).Failure);
+    }
+
+    [Fact]
+    public async Task EnrollAndRefresh_RejectCredentialsBelongingToAnotherDomain()
+    {
+        _store.Setup(s => s.EnrollDeviceAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
+              .ReturnsAsync(new EnrollResult(EnrollOutcome.Enrolled, "globex"));
+        var enroll = await Service.EnrollAsync(new EnrollmentRequest("KNV-7QH2-M9XD-4TRK", "pc", null, null));
+        Assert.Equal(SessionFailure.InvalidCode, enroll.Failure);
+
+        _store.Setup(s => s.GetDeviceCredentialAsync("dev-other", It.IsAny<CancellationToken>()))
+              .ReturnsAsync(new DeviceCredential("dev-other", "globex", DeviceSecrets.Hash("s3cret"), DeviceStatus.Active));
+        var refresh = await Service.RefreshAsync(new TokenRequest("dev-other", "s3cret", null, null));
+        Assert.Equal(SessionFailure.InvalidCredentials, refresh.Failure);
     }
 }
 

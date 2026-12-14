@@ -3,10 +3,13 @@
 @attribute [RequestFormLimits(MultipartBodyLengthLimit = 629145600)]
 @inject IControlPlaneStore Store
 @inject ReleaseService Releases
+@inject AuthorityOptions Authority
 @{
     ViewData["Title"] = "Downloads";
     var me = Principal.From(User)!;
-    var list = await Store.ListReleasesAsync(HttpContext.RequestAborted);
+    var list = TenantScope.TryResolve(me, null, Authority.TenantId, out _)
+        ? await Store.ListReleasesAsync(HttpContext.RequestAborted)
+        : [];
 }
 
 <h1>Downloads</h1>
