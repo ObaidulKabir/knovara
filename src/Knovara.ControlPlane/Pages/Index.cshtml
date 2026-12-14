@@ -34,7 +34,7 @@
     </tbody>
 </table>
 
-<h2>Desktop installer</h2>
+<h2>Installer</h2>
 <div class="card">
     @if (current is null)
     {
@@ -42,7 +42,9 @@
     }
     else
     {
-        <strong>Knovara Desktop @current.Version</strong>
+        <p class="muted" style="margin:0 0 10px">Includes the local runtime, the <code>knovara</code> CLI and the MCP server for Claude Code, alongside
+            the desktop app. No account needed - install it and add a folder. Enroll below only if you want this organization's shared server.</p>
+        <strong>Knovara @current.Version</strong>
         <span class="muted"> · @(current.SizeBytes / (1024 * 1024)) MB</span>
         <div><a class="btn primary" style="display:inline-block;margin-top:10px" href="/download/@current.ReleaseId">Download installer</a>
         <a href="/Downloads" style="margin-left:12px">All versions and checksums</a></div>

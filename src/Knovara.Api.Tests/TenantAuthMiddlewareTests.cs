@@ -114,4 +114,85 @@ public class TenantAuthMiddlewareTests
 
         await Assert.ThrowsAsync<ArgumentNullException>(() => middleware.InvokeAsync(null!));
     }
+
+    [Theory]
+    [InlineData("POST", "/api/resources/r1/version")]
+    [InlineData("POST", "/api/resources/r1/nodes")]
+    [InlineData("POST", "/api/resources/r1/failure")]
+    [InlineData("GET", "/api/resources/r1/content")]
+    public async Task Enabled_WorkerRole_AllowsWorkerRoutesWithTenantHeader(string method, string path)
+    {
+        var (middleware, nextCalled) = Build(new TenantAuthOptions { Enabled = true });
+        var context = Context(header: "acme", claims: new Claim("role", "worker"));
+        context.Request.Method = method;
+        context.Request.Path = path;
+
+        await middleware.InvokeAsync(context);
+
+        Assert.True(nextCalled());
+        Assert.Equal("acme", context.Request.Headers[TenantHeader.Name]);
+    }
+
+    [Fact]
+    public async Task Enabled_WorkerRole_RequiresTenantHeaderOnWorkerRoutes()
+    {
+        var (middleware, nextCalled) = Build(new TenantAuthOptions { Enabled = true });
+        var context = Context(claims: new Claim("role", "worker"));
+        context.Request.Method = "POST";
+        context.Request.Path = "/api/resources/r1/version";
+
+        await middleware.InvokeAsync(context);
+
+        Assert.False(nextCalled());
+        Assert.Equal(StatusCodes.Status400BadRequest, context.Response.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("POST", "/api/retrieval/ask")]
+    [InlineData("GET", "/api/resources")]
+    [InlineData("POST", "/api/resources/upload")]
+    [InlineData("DELETE", "/api/resources/r1")]
+    public async Task Enabled_WorkerRole_IsForbiddenOnClientRoutes(string method, string path)
+    {
+        var (middleware, nextCalled) = Build(new TenantAuthOptions { Enabled = true });
+        var context = Context(header: "acme", claims: new Claim("role", "worker"));
+        context.Request.Method = method;
+        context.Request.Path = path;
+
+        await middleware.InvokeAsync(context);
+
+        Assert.False(nextCalled());
+        Assert.Equal(StatusCodes.Status403Forbidden, context.Response.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("/api/resources/r1/version")]
+    [InlineData("/api/resources/r1/nodes")]
+    [InlineData("/api/resources/r1/failure")]
+    public async Task Enabled_NonWorkerToken_IsForbiddenOnWorkerCallbackRoutes(string path)
+    {
+        var (middleware, nextCalled) = Build(new TenantAuthOptions { Enabled = true });
+        var context = Context(claims: [new Claim("tid", "acme"), new Claim("role", "device")]);
+        context.Request.Method = "POST";
+        context.Request.Path = path;
+
+        await middleware.InvokeAsync(context);
+
+        Assert.False(nextCalled());
+        Assert.Equal(StatusCodes.Status403Forbidden, context.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Enabled_TenantToken_CanReadOwnContentWithTenantOverwritten()
+    {
+        var (middleware, nextCalled) = Build(new TenantAuthOptions { Enabled = true });
+        var context = Context(header: "other", claims: new Claim("tid", "acme"));
+        context.Request.Method = "GET";
+        context.Request.Path = "/api/resources/r1/content";
+
+        await middleware.InvokeAsync(context);
+
+        Assert.True(nextCalled());
+        Assert.Equal("acme", context.Request.Headers[TenantHeader.Name]);
+    }
 }

@@ -1,4 +1,5 @@
 using Knovara.Cli;
+using Knovara.Common.Device;
 using Knovara.Common.Runtime;
 
 var parsed = Args.Parse(args);
@@ -15,12 +16,27 @@ var apiUrl = parsed.Option("api") ?? Environment.GetEnvironmentVariable("KNOVARA
 // A team/SaaS server always has a real tenant; the local runtime is single-user, so "local" needs no
 // setup. Pass --tenant (or $KNOVARA_TENANT) to keep several separate document sets on the same runtime.
 var tenant = parsed.Option("tenant") ?? Environment.GetEnvironmentVariable("KNOVARA_TENANT") ?? "local";
+var bearerToken = parsed.Option("token") ?? Environment.GetEnvironmentVariable("KNOVARA_JWT");
 
 // No-op against a remote --api; against the default loopback address, starts the installed runtime if
 // it is not already running, so a fresh install works right away with nothing to start by hand.
 await LocalRuntimeLauncher.EnsureRunningAsync(apiUrl, warn: msg => Console.Error.WriteLine($"knovara: {msg}"));
 
-using var client = new ApiClient(apiUrl, tenant);
+var cpUrl = Environment.GetEnvironmentVariable("KNOVARA_CONTROL_PLANE_URL");
+var serviceId = Environment.GetEnvironmentVariable("KNOVARA_SERVICE_ID");
+var serviceSecret = Environment.GetEnvironmentVariable("KNOVARA_SERVICE_SECRET");
+using var controlPlaneHttp = string.IsNullOrWhiteSpace(bearerToken)
+    && !string.IsNullOrWhiteSpace(cpUrl)
+    && !string.IsNullOrWhiteSpace(serviceId)
+    && !string.IsNullOrWhiteSpace(serviceSecret)
+    ? new HttpClient()
+    : null;
+
+using var client = controlPlaneHttp is not null
+    ? new ApiClient(apiUrl, tenant, new ServiceTokenProvider(
+        new ControlPlaneClient(controlPlaneHttp),
+        new ServiceIdentity(cpUrl!, serviceId!, serviceSecret!)))
+    : new ApiClient(apiUrl, tenant, bearerToken);
 using var cts = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) => { cts.Cancel(); e.Cancel = true; };
 
@@ -288,6 +304,8 @@ static void PrintHelp()
           --api    <url>   API base URL (default http://127.0.0.1:5299, or $KNOVARA_API_URL)
           --tenant <id>    Tenant id (default "local"; pass --tenant, or set $KNOVARA_TENANT, to keep
                            separate document sets on the same runtime)
+          --token  <jwt>   Bearer token (or $KNOVARA_JWT); alternatively set $KNOVARA_CONTROL_PLANE_URL,
+                           $KNOVARA_SERVICE_ID and $KNOVARA_SERVICE_SECRET for automatic refresh
 
         Against the default local address, the installed runtime is started automatically if it is not
         already running.

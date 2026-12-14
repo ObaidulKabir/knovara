@@ -1,4 +1,6 @@
 using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text.Json;
 using Knovara.ControlPlane.Data;
 using Knovara.ControlPlane.Services;
 using Microsoft.Extensions.Time.Testing;
@@ -456,5 +458,159 @@ public class ReleaseServiceTests : IDisposable
         Assert.Equal(AddReleaseOutcome.InvalidFile, (await Service().AddAsync(new MemoryStream([1]), "s.txt", "1.0.3", null, "ops")).Outcome);
 
         Assert.Empty(Directory.Exists(_dir) ? Directory.GetDirectories(_dir) : []);
+    }
+}
+
+public class AsymmetricTokenAndServiceCredentialTests
+{
+    [Fact]
+    public async Task EcPrivateKey_SignsEs256Tokens_VerifiableWithPublicKeyAndJwks_WithoutLeakingPrivateFields()
+    {
+        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var privatePem = ecdsa.ExportPkcs8PrivateKeyPem();
+        var publicPem = ecdsa.ExportSubjectPublicKeyInfoPem();
+        var opts = new TokenOptions { PrivateKey = privatePem, LifetimeMinutes = 15 };
+        opts.Validate();
+
+        using var issuer = new DeviceTokenIssuer(opts, new FakeTimeProvider(DateTimeOffset.UtcNow));
+        var jwksJson = issuer.GetJwksJson();
+
+        using var doc = JsonDocument.Parse(jwksJson);
+        var jwkElement = Assert.Single(doc.RootElement.GetProperty("keys").EnumerateArray());
+        Assert.Equal("EC", jwkElement.GetProperty("kty").GetString());
+        Assert.Equal("ES256", jwkElement.GetProperty("alg").GetString());
+        Assert.False(jwkElement.TryGetProperty("d", out _), "JWKS must never expose the private scalar 'd'.");
+
+        var deviceToken = issuer.Issue("dev-1", "acme");
+        var workerToken = issuer.IssueServiceToken("wrk_1", null, DeviceTokenIssuer.WorkerRole);
+        var serviceToken = issuer.IssueServiceToken("svc_1", "acme", DeviceTokenIssuer.ServiceRole);
+
+        using var publicEc = ECDsa.Create();
+        publicEc.ImportFromPem(publicPem);
+        var handler = new JsonWebTokenHandler();
+        var validation = new TokenValidationParameters
+        {
+            ValidIssuer = opts.Issuer,
+            ValidAudience = opts.Audience,
+            IssuerSigningKey = new ECDsaSecurityKey(publicEc),
+            ValidateIssuer = true,
+            ValidateAudience = true,
+            ValidateLifetime = true,
+            ValidateIssuerSigningKey = true
+        };
+
+        var devResult = await handler.ValidateTokenAsync(deviceToken.AccessToken, validation);
+        Assert.True(devResult.IsValid, devResult.Exception?.Message);
+        Assert.Equal("acme", devResult.Claims["tid"]);
+        Assert.Equal("device", devResult.Claims["role"]);
+
+        var wrkResult = await handler.ValidateTokenAsync(workerToken.AccessToken, validation);
+        Assert.True(wrkResult.IsValid, wrkResult.Exception?.Message);
+        Assert.Equal("worker", wrkResult.Claims["role"]);
+        Assert.False(wrkResult.Claims.ContainsKey("tid"));
+
+        var svcResult = await handler.ValidateTokenAsync(serviceToken.AccessToken, validation);
+        Assert.True(svcResult.IsValid, svcResult.Exception?.Message);
+        Assert.Equal("acme", svcResult.Claims["tid"]);
+        Assert.Equal("service", svcResult.Claims["role"]);
+
+        // Also validate directly against the serialized JWKS
+        var jwks = new JsonWebKeySet(jwksJson);
+        var jwksValidation = new TokenValidationParameters
+        {
+            ValidIssuer = opts.Issuer,
+            ValidAudience = opts.Audience,
+            IssuerSigningKeys = jwks.GetSigningKeys(),
+            ValidateIssuer = true,
+            ValidateAudience = true,
+            ValidateLifetime = true,
+            ValidateIssuerSigningKey = true
+        };
+        Assert.True((await handler.ValidateTokenAsync(workerToken.AccessToken, jwksValidation)).IsValid);
+    }
+
+    [Fact]
+    public async Task RsaPrivateKey_SignsRs256Tokens_AndRejectsWeakRsaOrPublicOnlyPem()
+    {
+        using var weakRsa = RSA.Create(1024);
+        Assert.Throws<InvalidOperationException>(() => new TokenOptions { PrivateKey = weakRsa.ExportPkcs8PrivateKeyPem() }.Validate());
+
+        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        Assert.Throws<InvalidOperationException>(() => new TokenOptions { PrivateKey = ecdsa.ExportSubjectPublicKeyInfoPem() }.Validate());
+
+        using var rsa = RSA.Create(2048);
+        var opts = new TokenOptions { PrivateKey = rsa.ExportPkcs8PrivateKeyPem() };
+        opts.Validate();
+
+        using var issuer = new DeviceTokenIssuer(opts, new FakeTimeProvider(DateTimeOffset.UtcNow));
+        var jwksJson = issuer.GetJwksJson();
+        using var doc = JsonDocument.Parse(jwksJson);
+        var jwkElement = Assert.Single(doc.RootElement.GetProperty("keys").EnumerateArray());
+        Assert.Equal("RSA", jwkElement.GetProperty("kty").GetString());
+        Assert.Equal("RS256", jwkElement.GetProperty("alg").GetString());
+        Assert.False(jwkElement.TryGetProperty("d", out _));
+        Assert.False(jwkElement.TryGetProperty("p", out _));
+
+        var token = issuer.IssueServiceToken("svc_rsa", "acme", DeviceTokenIssuer.ServiceRole);
+        var jwks = new JsonWebKeySet(jwksJson);
+        var result = await new JsonWebTokenHandler().ValidateTokenAsync(token.AccessToken, new TokenValidationParameters
+        {
+            ValidIssuer = opts.Issuer,
+            ValidAudience = opts.Audience,
+            IssuerSigningKeys = jwks.GetSigningKeys(),
+            ValidateIssuer = true,
+            ValidateAudience = true,
+            ValidateLifetime = true,
+            ValidateIssuerSigningKey = true
+        });
+        Assert.True(result.IsValid, result.Exception?.Message);
+    }
+
+    [Fact]
+    public async Task ServiceCredentialService_CreatesExchangesAndEnforcesRevocation()
+    {
+        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var opts = new TokenOptions { PrivateKey = ecdsa.ExportPkcs8PrivateKeyPem(), LifetimeMinutes = 15 };
+        var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        using var issuer = new DeviceTokenIssuer(opts, clock);
+        var store = new Mock<IControlPlaneStore>();
+
+        string? storedHash = null;
+        string? storedKind = null;
+        string? storedTenant = null;
+        store.Setup(s => s.CreateServiceCredentialAsync(
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>(), It.IsAny<string>(),
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
+            .Callback<string, string, string?, string, string, string, DateTime, CancellationToken>(
+                (_, kind, tenant, _, hash, _, _, _) => { storedKind = kind; storedTenant = tenant; storedHash = hash; })
+            .Returns(Task.CompletedTask);
+
+        var svc = new ServiceCredentialService(store.Object, issuer, new DataPlaneOptions(), opts, clock);
+        var created = await svc.CreateAsync(ServiceCredentialKind.Worker, "ignored-tenant", "docling-worker", "ops@x.io", staticJwtDays: 7);
+
+        Assert.NotNull(created);
+        Assert.StartsWith("wrk_", created!.CredentialId);
+        Assert.Null(created.TenantId);
+        Assert.Null(storedTenant);
+        Assert.Equal(ServiceCredentialKind.Worker, storedKind);
+        Assert.NotNull(storedHash);
+        Assert.NotEqual(created.Secret, storedHash);
+        Assert.NotNull(created.StaticJwt);
+
+        store.Setup(s => s.GetServiceCredentialAsync(created.CredentialId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ServiceCredentialSecret(created.CredentialId, ServiceCredentialKind.Worker, null, storedHash!, DeviceStatus.Active));
+
+        var exchanged = await svc.ExchangeTokenAsync(new ServiceTokenRequest(created.CredentialId, created.Secret));
+        Assert.Equal(ServiceTokenFailure.None, exchanged.Failure);
+        Assert.Equal(ServiceCredentialKind.Worker, exchanged.Session!.Kind);
+        Assert.Null(exchanged.Session.TenantId);
+
+        var wrongSecret = await svc.ExchangeTokenAsync(new ServiceTokenRequest(created.CredentialId, "wrong"));
+        Assert.Equal(ServiceTokenFailure.InvalidCredentials, wrongSecret.Failure);
+
+        store.Setup(s => s.GetServiceCredentialAsync(created.CredentialId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ServiceCredentialSecret(created.CredentialId, ServiceCredentialKind.Worker, null, storedHash!, DeviceStatus.Revoked));
+        var revoked = await svc.ExchangeTokenAsync(new ServiceTokenRequest(created.CredentialId, created.Secret));
+        Assert.Equal(ServiceTokenFailure.Revoked, revoked.Failure);
     }
 }

@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Knovara.Api.Middleware;
 
 namespace Knovara.Api.Tests;
@@ -15,20 +16,62 @@ public class TenantAuthOptionsTests
         var options = new TenantAuthOptions();
 
         Assert.False(options.Enabled);
+        Assert.Null(options.PublicKey);
+        Assert.Null(options.JwksUrl);
         Assert.Null(options.SigningKey);
         Assert.Null(options.Issuer);
         Assert.Null(options.Audience);
     }
 
     [Fact]
-    public void Defaults_UseTidClaim()
+    public void Defaults_UseTidAndRoleClaims()
     {
-        Assert.Equal("tid", new TenantAuthOptions().TenantClaim);
+        var options = new TenantAuthOptions();
+        Assert.Equal("tid", options.TenantClaim);
+        Assert.Equal("role", options.RoleClaim);
+        Assert.Equal("worker", options.WorkerRole);
     }
 
     [Fact]
     public void MinimumSigningKey_MatchesHs256HashSize()
     {
         Assert.Equal(256 / 8, TenantAuthOptions.MinimumSigningKeyBytes);
+    }
+
+    [Fact]
+    public void StartupValidation_RejectsMissingKeysShortSymmetricWeakRsaAndMalformedPem()
+    {
+        Assert.Throws<InvalidOperationException>(() => TenantJwtConfiguration.ValidateAndPrepare(new TenantAuthOptions { Enabled = true }));
+        Assert.Throws<InvalidOperationException>(() => TenantJwtConfiguration.ValidateAndPrepare(new TenantAuthOptions { Enabled = true, SigningKey = "short" }));
+        Assert.Throws<InvalidOperationException>(() => TenantJwtConfiguration.ValidateAndPrepare(new TenantAuthOptions { Enabled = true, PublicKey = "not-a-pem" }));
+        Assert.Throws<InvalidOperationException>(() => TenantJwtConfiguration.ValidateAndPrepare(new TenantAuthOptions { Enabled = true, JwksUrl = "ftp://bad/jwks" }));
+
+        using var weakRsa = RSA.Create(1024);
+        Assert.Throws<InvalidOperationException>(() => TenantJwtConfiguration.ValidateAndPrepare(
+            new TenantAuthOptions { Enabled = true, PublicKey = weakRsa.ExportSubjectPublicKeyInfoPem() }));
+    }
+
+    [Fact]
+    public void StartupValidation_AcceptsEcPublicKeyOrJwksUrlWithoutSigningKey()
+    {
+        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var (staticKeys, jwksUri, hasSymmetric) = TenantJwtConfiguration.ValidateAndPrepare(new TenantAuthOptions
+        {
+            Enabled = true,
+            PublicKey = ecdsa.ExportSubjectPublicKeyInfoPem()
+        });
+
+        Assert.Single(staticKeys);
+        Assert.Null(jwksUri);
+        Assert.False(hasSymmetric);
+
+        var (jwksStatic, uri, sym) = TenantJwtConfiguration.ValidateAndPrepare(new TenantAuthOptions
+        {
+            Enabled = true,
+            JwksUrl = "https://control.example.com/.well-known/jwks.json"
+        });
+        Assert.Empty(jwksStatic);
+        Assert.Equal("https://control.example.com/.well-known/jwks.json", uri!.ToString());
+        Assert.False(sym);
     }
 }

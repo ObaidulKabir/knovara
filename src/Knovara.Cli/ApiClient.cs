@@ -1,7 +1,9 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Knovara.Common.Device;
 
 namespace Knovara.Cli;
 
@@ -23,11 +25,44 @@ public sealed class ApiClient : IDisposable
     };
 
     private readonly HttpClient _http;
+    private readonly bool _ownsHttpClient;
 
-    public ApiClient(string baseUrl, string tenantId)
+    public ApiClient(string baseUrl, string tenantId, string? bearerToken = null)
+        : this(CreateHttpClient(baseUrl, tenantId, bearerToken), ownsHttpClient: true)
     {
-        _http = new HttpClient { BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/"), Timeout = TimeSpan.FromSeconds(120) };
-        _http.DefaultRequestHeaders.Add("X-Tenant-Id", tenantId);
+    }
+
+    public ApiClient(string baseUrl, string tenantId, ITokenProvider tokens)
+        : this(CreateHttpClient(baseUrl, tenantId, tokens), ownsHttpClient: true)
+    {
+    }
+
+    public ApiClient(HttpClient http, bool ownsHttpClient = false)
+    {
+        _http = http;
+        _ownsHttpClient = ownsHttpClient;
+    }
+
+    public static HttpClient CreateHttpClient(string baseUrl, string tenantId, string? bearerToken)
+    {
+        var http = new HttpClient { BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/"), Timeout = TimeSpan.FromSeconds(120) };
+        http.DefaultRequestHeaders.Add("X-Tenant-Id", tenantId);
+        if (!string.IsNullOrWhiteSpace(bearerToken))
+        {
+            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", bearerToken);
+        }
+        return http;
+    }
+
+    public static HttpClient CreateHttpClient(string baseUrl, string tenantId, ITokenProvider tokens)
+    {
+        var http = new HttpClient(new BearerTokenHandler(tokens) { InnerHandler = new HttpClientHandler() })
+        {
+            BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/"),
+            Timeout = TimeSpan.FromSeconds(120)
+        };
+        http.DefaultRequestHeaders.Add("X-Tenant-Id", tenantId);
+        return http;
     }
 
     public Task<ResourceReference> IngestAsync(string uri, string type, CancellationToken ct) =>
@@ -68,10 +103,22 @@ public sealed class ApiClient : IDisposable
     {
         if (response.IsSuccessStatusCode) return;
         var body = await response.Content.ReadAsStringAsync(ct);
+        if (response.StatusCode == HttpStatusCode.Unauthorized)
+        {
+            throw new ApiException(
+                "401 Unauthorized: set --token / KNOVARA_JWT or KNOVARA_CONTROL_PLANE_URL + KNOVARA_SERVICE_ID + KNOVARA_SERVICE_SECRET.");
+        }
+        if (response.StatusCode == HttpStatusCode.Forbidden)
+        {
+            throw new ApiException($"403 Forbidden: {Truncate(body, 500)}");
+        }
         throw new ApiException($"{(int)response.StatusCode} {response.ReasonPhrase}: {Truncate(body, 500)}");
     }
 
     private static string Truncate(string value, int max) => value.Length <= max ? value : value[..max] + "…";
 
-    public void Dispose() => _http.Dispose();
+    public void Dispose()
+    {
+        if (_ownsHttpClient) _http.Dispose();
+    }
 }

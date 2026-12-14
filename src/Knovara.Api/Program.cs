@@ -9,9 +9,6 @@ using Knovara.KnowledgeRepresentation;
 using Knovara.Models;
 using Knovara.Retrieval;
 using Npgsql;
-using Microsoft.AspNetCore.Authentication.JwtBearer;
-using Microsoft.IdentityModel.Tokens;
-using System.Text;
 using Knovara.Api.Middleware;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -110,32 +107,7 @@ builder.Services.AddSingleton<IEvaluationService, InMemoryEvaluationService>();
 builder.Services.AddSingleton(tenantAuth);
 if (tenantAuth.Enabled)
 {
-    if (string.IsNullOrWhiteSpace(tenantAuth.SigningKey)
-        || Encoding.UTF8.GetByteCount(tenantAuth.SigningKey) < TenantAuthOptions.MinimumSigningKeyBytes)
-    {
-        // Fail at startup rather than on the first request that tries to validate a token.
-        throw new InvalidOperationException(
-            $"Authentication:SigningKey must be at least {TenantAuthOptions.MinimumSigningKeyBytes} bytes when "
-            + "Authentication:Enabled is true. Supply it from configuration or a secret store, never from source.");
-    }
-
-    builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
-        .AddJwtBearer(options =>
-        {
-            // Off, or inbound claims are renamed to legacy URIs ("tid" becomes
-            // .../identity/claims/tenantid) and Authentication:TenantClaim would not match the token.
-            options.MapInboundClaims = false;
-            options.TokenValidationParameters = new TokenValidationParameters
-            {
-                ValidateIssuer = tenantAuth.Issuer is not null,
-                ValidIssuer = tenantAuth.Issuer,
-                ValidateAudience = tenantAuth.Audience is not null,
-                ValidAudience = tenantAuth.Audience,
-                ValidateLifetime = true,
-                ValidateIssuerSigningKey = true,
-                IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(tenantAuth.SigningKey))
-            };
-        });
+    TenantJwtConfiguration.Configure(builder.Services, tenantAuth);
 }
 
 var app = builder.Build();
@@ -169,3 +141,6 @@ app.UseAuthorization();
 app.MapControllers();
 
 app.Run();
+
+/// <summary>Needed so integration tests can reference the entry point.</summary>
+public partial class Program;

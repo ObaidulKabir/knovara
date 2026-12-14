@@ -48,6 +48,7 @@ services/
   model-service                Self-hosted embeddings and reranking (FastAPI + fastembed, CPU)
 eval/
   run_benchmark.py             Retrieval benchmark over questions.json; reports in eval/results/
+  run_token_comparison.py      Tokens and time per completed task vs raw reading and RAG
 installer/
   build-installer.ps1          Builds the Windows desktop installer (Inno Setup)
 infra/
@@ -170,6 +171,17 @@ questions cover the three files in `sources/samples` and four arXiv papers — t
 technical report (2408.09869), Sentence-BERT (1908.10084), Dense Passage Retrieval (2004.04906)
 and ColBERT (2004.12832) — all ingested for tenant `acme`.
 
+Token savings versus raw reading and RAG (the pricing gate in
+`business_architecture.md`) is a separate harness: it asks the same questions through
+raw source text, Semantic search, HybridRerank, and `POST /ask`, and reports tokens of
+the evidence package (characters/4, the API's own estimate) plus time per completed task.
+
+```powershell
+python eval/run_token_comparison.py
+```
+
+On the 215-question set (2026-12-13) Knovara `/ask` used about 92% fewer tokens than reading the mapped source and matched HybridRerank on completion (86%); it did not beat Semantic RAG on tokens at topK=5. Reports land in `eval/results/` as `*-tokens.md`.
+
 ## Endpoints
 
 Interactive docs (Development only, same as `/openapi/v1.json` itself — not exposed by default in
@@ -186,7 +198,7 @@ How far that header is trusted depends on the "Authentication" setting below.
 - `GET /api/resources/{resourceId}` — the resource, with its current version, status and, if it `Failed`, the `error` reason.
 - `GET /api/resources` — the caller's resources, most recently updated first. Filter with `?status=Failed`, `?type=Website` and `?q=` (case-insensitive substring of the URI); page with `?limit=` (1-500, default 100) and `?offset=`. The total number of matches is in the `X-Total-Count` response header, so the body stays a plain array. Backs the desktop app's "Documents" tab.
 - `GET /api/resources/stats` — what the caller has stored: resources by status and type, searchable passages, embedded passages, characters of extracted text, bytes of uploaded originals. Use it to decide whether to prune.
-- `GET /api/resources/{resourceId}/passages?limit=&offset=` — the passages actually extracted and stored for the resource (text truncated to 500 characters), in reading order; to check a document was understood as expected.
+- `GET /api/resources/{resourceId}/passages?limit=&offset=&full=` — the passages actually extracted and stored for the resource, in reading order; to check a document was understood as expected. Text is truncated to 500 characters unless `full=true`.
 - `POST /api/resources/upload` — add a document from content you hold, with no shared volume or public URL: `{ "fileName": "runbook.md", "content": "# text…" }` or `{ "fileName": "report.pdf", "contentBase64": "…" }`. Supports pdf, docx, pptx, html, md (a `.txt` name is stored as `.md`); up to 25 MB. Returns `202` and the resource, like ingest. Uploading the same `fileName` again **replaces** the document and re-processes it. The bytes are kept in Postgres (`resource_uploads`) and the worker fetches them back from the API, so the worker needs `KNOVARA_API_BASE_URL` to reach it (it already does for its callbacks).
 - `GET /api/resources/{resourceId}/content` — the original bytes of an uploaded document (`404` for URL-sourced resources).
 - `POST /api/resources/{resourceId}/reingest` — queue an existing resource for processing again (retry a `Failed` one, or pick up a changed web page). Its current content stays searchable until the new version is ready.
@@ -204,29 +216,36 @@ Off by default. `TenantAuthMiddleware` then passes the `X-Tenant-Id` header thro
 is only safe on a developer machine or behind a gateway that sets the header itself — any caller can
 otherwise name any tenant.
 
-Turn it on in configuration (or with `Authentication__Enabled=true` / `Authentication__SigningKey=…`
-in the environment):
+Turn it on in configuration (or with `Authentication__Enabled=true` and `Authentication__JwksUrl=…` or
+`Authentication__PublicKey=…` in the environment; legacy symmetric `Authentication__SigningKey=…` is
+still supported for single-deployment setups):
 
 ```json
 "Authentication": {
   "Enabled": true,
-  "SigningKey": "<at least 32 bytes, from a secret store — never commit one>",
+  "JwksUrl": "http://localhost:5400/.well-known/jwks.json",
+  "Issuer": "knovara-control-plane",
+  "Audience": "knovara-api",
   "TenantClaim": "tid"
 }
 ```
 
-With it on, every route — including the worker-facing ones — requires a valid bearer token, and the
-tenant comes only from the token's `TenantClaim`, **overwriting** whatever header the caller sent, so
-a spoofed header cannot reach another tenant. A request with no token is `401`; a valid token with no
-tenant claim is `403`. `Issuer` and `Audience` are validated only when set. A key shorter than 32
-bytes fails at startup rather than on the first request, because HS256 would reject it at validation
-time. JWT inbound claim mapping is disabled, so `TenantClaim` matches the token's own name rather than
-being silently rewritten to a legacy URI.
+With it on, every route — including the worker-facing ones — requires a valid bearer token. Client
+tokens (enrolled desktops, CLI, MCP) get their tenant only from the token's `TenantClaim`,
+**overwriting** whatever header the caller sent, so a spoofed header cannot reach another tenant,
+and are forbidden (`403`) from calling worker ingestion callbacks (`version`, `nodes`, `failure`).
+Worker credentials (`role=worker`) are scoped to worker routes (`version`, `nodes`, `failure`, and
+upload `content`) using the job's `X-Tenant-Id` and are forbidden (`403`) from tenant retrieval or
+management routes. A request with no token is `401`; a non-worker token with no tenant claim is
+`403`. `Issuer` and `Audience` are validated only when set. Asymmetric keys accept ECDSA (P-256+)
+and RSA (2048+ bits) via `PublicKey` or `JwksUrl`; a symmetric `SigningKey` shorter than 32 bytes
+fails at startup rather than on the first request. JWT inbound claim mapping is disabled, so
+`TenantClaim` matches the token's own name rather than being silently rewritten to a legacy URI.
 
-Still missing before this is real authentication: nothing issues tokens yet, and the Docling worker
-has no credential of its own — so enabling it today also locks out the worker, the CLI and the
-benchmark. The middleware is unit-tested, but the end-to-end token path was verified by hand; an
-integration test through the real JWT pipeline needs `Microsoft.AspNetCore.Mvc.Testing`.
+The control plane issues device tokens (`POST /api/device/token`), service tokens for the CLI, MCP
+server and document worker (`POST /api/service/token`), and publishes its public keys at
+`GET /.well-known/jwks.json`. The real JWT pipeline is covered by `JwtAuthIntegrationTests` using
+`Microsoft.AspNetCore.Mvc.Testing`.
 
 ## CLI
 
@@ -277,7 +296,8 @@ Configuration is by environment variable:
 |---|---|
 | `KNOVARA_TENANT_ID` | Default `local` (the local runtime is single-user). A team/SaaS server needs a real tenant. |
 | `KNOVARA_API_URL` | Default `http://127.0.0.1:5299`. |
-| `KNOVARA_JWT` | Bearer token, when the API runs with `Authentication:Enabled`. |
+| `KNOVARA_JWT` | Static bearer token, when the API runs with `Authentication:Enabled`. |
+| `KNOVARA_CONTROL_PLANE_URL`, `KNOVARA_SERVICE_ID`, `KNOVARA_SERVICE_SECRET` | Service credential for automatic short-lived token refresh via `POST /api/service/token` (alternative to `KNOVARA_JWT`). |
 
 The tenant is deliberately server configuration and not a tool argument, so a model (or text injected into a
 document it read) cannot switch to another tenant's data.
@@ -344,34 +364,36 @@ its current token expires, at most `Tokens:LifetimeMinutes` (default 15). It is 
 ### Run it
 
 ```powershell
-# one key shared by the control plane (signs) and the API (validates); keep it secret, 32+ bytes
-$key = [Convert]::ToBase64String((1..48 | ForEach-Object { Get-Random -Maximum 256 }) -as [byte[]])
+# generate an asymmetric ECDSA P-256 signing key (PEM); only the control plane holds the private key
+$ec = [System.Security.Cryptography.ECDsa]::Create([System.Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+$privatePem = $ec.ExportPkcs8PrivateKeyPem()
 
 # control plane (Postgres must be running; see "Run locally")
-$env:Tokens__SigningKey = $key
+$env:Tokens__PrivateKey = $privatePem
 $env:DataPlane__BaseUrl = "http://localhost:5299"          # where enrolled desktops are told to send requests
 $env:Bootstrap__AdminEmail = "you@example.com"             # first platform account; only used when none exist
 $env:Bootstrap__AdminPassword = "<12+ characters>"
 dotnet run --project src/Knovara.ControlPlane --urls http://localhost:5400
 
-# the API must validate those tokens: same key, issuer and audience
+# the API validates tokens via the control plane's public JWKS (or Authentication__PublicKey PEM)
 $env:Authentication__Enabled = "true"
-$env:Authentication__SigningKey = $key
+$env:Authentication__JwksUrl = "http://localhost:5400/.well-known/jwks.json"
 $env:Authentication__Issuer = "knovara-control-plane"
 $env:Authentication__Audience = "knovara-api"
 dotnet run --project src/Knovara.Api
 ```
 
-Open `http://localhost:5400`, sign in, create a tenant, then create an enrollment code for it. With Docker:
-`docker compose -f infra/docker-compose.yml --profile saas up -d control-plane` (set `TOKEN_SIGNING_KEY`,
+Open `http://localhost:5400`, sign in, create a tenant, then create an enrollment code or service token for it
+(and create a worker credential under **Worker credentials** if running the Docling worker with auth enabled). With Docker:
+`docker compose -f infra/docker-compose.yml --profile saas up -d control-plane` (set `TOKEN_PRIVATE_KEY`,
 `CONTROL_PLANE_ADMIN_EMAIL`, `CONTROL_PLANE_ADMIN_PASSWORD`). Remove the bootstrap settings after the first start.
-`Tokens:SigningKey` is required and checked at startup; the dashboard cookie is `Secure` whenever the request is
+`Tokens:PrivateKey` (or legacy `Tokens:SigningKey`) is required and checked at startup; the dashboard cookie is `Secure` whenever the request is
 HTTPS, so **serve it over HTTPS (a reverse proxy is enough) before exposing it**.
 
-Desktop-facing endpoints (JSON, no cookie): `POST /api/enroll` `{ code, deviceName, appVersion, os }`,
-`POST /api/device/token` `{ deviceId, deviceSecret, appVersion, os }` (both return the API address, a token and the
-newest published installer version), `GET /api/releases/latest` (public version metadata). Enrollment is rate limited
-per IP and answers an unknown, expired, revoked or used-up code identically.
+Desktop- and service-facing endpoints (JSON, no cookie): `GET /.well-known/jwks.json` (public signing keys),
+`POST /api/enroll` `{ code, deviceName, appVersion, os }`, `POST /api/device/token` `{ deviceId, deviceSecret, appVersion, os }`,
+`POST /api/service/token` `{ serviceId, serviceSecret }`, and `GET /api/releases/latest` (public version metadata).
+Enrollment and token endpoints are rate limited per IP.
 
 ### Installer
 
@@ -429,15 +451,10 @@ none of them is in this repository.
 
 ### Known limits
 
-- **Turning on API authentication currently breaks ingestion.** The document worker calls the API without a
-  credential, so with `Authentication:Enabled` its callbacks get `401`. Retrieval and management from enrolled
-  desktops work; ingesting does not until the worker gets a service credential.
-- **The MCP server and CLI have no credential of their own.** With authentication on they need `KNOVARA_JWT`, and a
-  device token only lasts 15 minutes. They need service tokens (or API keys) issued from the dashboard.
-- Tokens are signed with one shared symmetric key (HS256) known to both services; fine for one deployment, replace
-  it with an asymmetric key pair before several parties validate tokens.
 - No password-reset email: a forgotten password needs the operator (or a database edit). There is no tenant
   deletion or self-service sign-up on purpose.
+- **Revocation is bounded, not instant:** device and service credentials exchange for 15-minute JWTs by default,
+  so revoking one blocks new tokens immediately while existing JWTs expire within `Tokens:LifetimeMinutes`.
 
 ## Run locally
 
@@ -505,7 +522,6 @@ module is set out in [`business_model_and_monetization_policy.md`](business_mode
 
 ## Next steps
 
-0. **Authentication.** The middleware and token validation exist (see "Authentication" above) but are off by default, because nothing issues tokens yet and the worker has no credential of its own. Finish it: a token endpoint or external issuer, a worker credential for `version`/`nodes`/`failure`, and an integration test through the real JWT pipeline.
 1. **Phase 2 remainder:** section and document summaries (with a self-hosted LLM), and tier S1 of system_architecture.md "Retrieval Strategy by Data Size": the distractor scaling test, and revisiting `AdaptiveMarginThreshold` once the question set covers corpora where most questions are *not* ambiguous (this one escalates 77% of the time, so the latency saving is smaller than hoped).
 2. **Phase 3 — context memory:** replace `InMemoryContextMemoryService` with Redis, and persist evaluation metrics to the `task_metrics` table.
 3. **Phase 4 — code intelligence:** Tree-sitter parsing for `Code` sources.

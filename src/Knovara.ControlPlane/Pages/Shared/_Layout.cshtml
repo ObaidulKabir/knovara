@@ -24,8 +24,8 @@
     {
         <nav>
             <a href="/">Overview</a>
-            @if (me.IsPlatform) { <a href="/Tenants">Tenants</a> }
-            else { <a href="/Devices">Devices</a><a href="/Codes">Enrollment codes</a> }
+            @if (me.IsPlatform) { <a href="/Tenants">Tenants</a><a href="/ServiceTokens?kind=worker">Worker credentials</a> }
+            else { <a href="/Devices">Devices</a><a href="/Codes">Enrollment codes</a><a href="/ServiceTokens">Service tokens</a> }
             <a href="/Downloads">Downloads</a>
         </nav>
         <div class="who">
