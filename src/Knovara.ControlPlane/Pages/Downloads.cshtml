@@ -3,14 +3,18 @@
 @attribute [RequestFormLimits(MultipartBodyLengthLimit = 629145600)]
 @inject IControlPlaneStore Store
 @inject ReleaseService Releases
+@inject AuthorityOptions Authority
 @{
     ViewData["Title"] = "Downloads";
     var me = Principal.From(User)!;
-    var list = await Store.ListReleasesAsync(HttpContext.RequestAborted);
+    var list = TenantScope.TryResolve(me, null, Authority.TenantId, out _)
+        ? await Store.ListReleasesAsync(HttpContext.RequestAborted)
+        : [];
 }
 
 <h1>Downloads</h1>
-<p class="sub">Knovara Desktop installers. After installing, enroll the app with a code from your administrator.</p>
+<p class="sub">Knovara installers: the desktop app, the local runtime, the <code>knovara</code> CLI and the MCP server for Claude Code.
+    Works standalone with no account - enroll with a code from your administrator only if you want this organization's shared server.</p>
 
 @if (Message is not null) { <div class="notice @(Failed ? "err" : "ok")">@Message</div> }
 

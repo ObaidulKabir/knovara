@@ -1,0 +1,86 @@
+@page
+@inject IControlPlaneStore Store
+@inject AccountService Accounts
+@inject AuthorityOptions Authority
+@{
+    ViewData["Title"] = "Domain & access";
+    var domain = await Store.GetTenantAsync(Authority.TenantId, HttpContext.RequestAborted);
+    var accounts = (await Store.ListAccountsAsync(null, HttpContext.RequestAborted))
+        .Where(a => a.Role == Roles.Platform || string.Equals(a.TenantId, Authority.TenantId, StringComparison.Ordinal))
+        .ToList();
+}
+
+<h1>Authority domain</h1>
+<p class="sub">Single-domain deployment (<span class="mono">@Authority.TenantId</span>). One instance administers only this customer's domain.</p>
+
+@if (Message is not null) { <div class="notice @(Failed ? "err" : "ok")">@Message</div> }
+
+@if (domain is not null)
+{
+    <div class="card">
+        <div><strong>@domain.Name</strong> <span class="mono muted">(@domain.TenantId)</span></div>
+        <div class="muted" style="margin-top:4px">
+            Active devices: <strong>@domain.ActiveDevices</strong>@(domain.DeviceLimit is { } l ? $" / {l}" : " (no limit)")
+            · <a href="/Devices">Manage devices</a> · <a href="/Codes">Enrollment codes</a>
+        </div>
+    </div>
+}
+
+<h2>Accounts</h2>
+<table>
+    <thead><tr><th>Email</th><th>Role</th><th>Domain</th></tr></thead>
+    <tbody>
+    @foreach (var a in accounts)
+    {
+        <tr>
+            <td>@a.Email</td>
+            <td><span class="pill">@(a.Role == Roles.Platform ? "operator" : "admin")</span></td>
+            <td class="mono">@(a.TenantId ?? Authority.TenantId)</td>
+        </tr>
+    }
+    @if (accounts.Count == 0) { <tr><td colspan="3" class="empty">No accounts yet.</td></tr> }
+    </tbody>
+</table>
+
+<h2>Add a domain administrator</h2>
+<form method="post" class="inline card" asp-page-handler="CreateAdmin">
+    <label>Domain <input value="@Authority.TenantId" disabled style="width:140px" /></label>
+    <label>Email <input name="email" type="email" required /></label>
+    <label>Temporary password <input name="password" type="password" minlength="12" autocomplete="new-password" required /></label>
+    <button class="primary" type="submit">Add administrator</button>
+</form>
+
+@functions {
+    public string? Message { get; set; }
+    public bool Failed { get; set; }
+
+    public void OnGet()
+    {
+        Message = TempData["Msg"] as string;
+        Failed = TempData["Failed"] is true;
+    }
+
+    public async Task<IActionResult> OnPostCreateAdminAsync(string? email, string? password)
+    {
+        var me = Principal.From(User)!;
+        if (!me.IsOperator) return Forbid();
+
+        if (await Store.GetTenantAsync(Authority.TenantId, HttpContext.RequestAborted) is null)
+        {
+            await Store.CreateTenantAsync(Authority.TenantId, Authority.DisplayName.Trim(), Authority.DeviceLimit, HttpContext.RequestAborted);
+        }
+
+        // Domain is always pinned to this deployment's Authority.TenantId — never taken from the request.
+        var outcome = await Accounts.CreateAsync(email, password, Roles.Tenant, Authority.TenantId, HttpContext.RequestAborted);
+        return outcome switch
+        {
+            CreateAccountOutcome.Created => Ok($"Added {email!.Trim().ToLowerInvariant()} as administrator of '{Authority.TenantId}'. Share the temporary password securely; they can change it under Account."),
+            CreateAccountOutcome.EmailTaken => Fail("That email already has an account."),
+            CreateAccountOutcome.InvalidEmail => Fail("Enter a valid email address."),
+            _ => Fail(AccountService.PasswordProblem(password, email) ?? "That password is not acceptable.")
+        };
+    }
+
+    private IActionResult Ok(string message) { TempData["Msg"] = message; return RedirectToPage(); }
+    private IActionResult Fail(string message) { TempData["Msg"] = message; TempData["Failed"] = true; return RedirectToPage(); }
+}

@@ -10,11 +10,14 @@ var builder = WebApplication.CreateBuilder(args);
 var postgres = builder.Configuration.GetConnectionString("Postgres")
     ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required. See README.md \"Control plane\".");
 
-// Fail at startup, not on the first enrollment: a missing or short signing key would otherwise surface as a 500.
+// Fail at startup, not on the first enrollment: a missing or short signing key (or invalid domain id) would otherwise surface as a 500.
 var tokens = builder.Configuration.GetSection("Tokens").Get<TokenOptions>() ?? new TokenOptions();
 tokens.Validate();
+var authority = builder.Configuration.GetSection("Authority").Get<AuthorityOptions>() ?? new AuthorityOptions();
+authority.Validate();
 
 builder.Services.AddSingleton(tokens);
+builder.Services.AddSingleton(authority);
 builder.Services.AddSingleton(builder.Configuration.GetSection("DataPlane").Get<DataPlaneOptions>() ?? new DataPlaneOptions());
 builder.Services.AddSingleton(builder.Configuration.GetSection("Releases").Get<ReleaseOptions>() ?? new ReleaseOptions());
 builder.Services.AddSingleton(builder.Configuration.GetSection("Bootstrap").Get<BootstrapOptions>() ?? new BootstrapOptions());
@@ -42,7 +45,7 @@ builder.Services
     });
 
 builder.Services.AddAuthorization(options =>
-    options.AddPolicy("Platform", policy => policy.RequireRole(Roles.Platform)));
+    options.AddPolicy("Operator", policy => policy.RequireRole(Roles.Platform)));
 
 builder.Services.AddRateLimiter(options =>
 {
@@ -61,7 +64,7 @@ builder.Services.AddRazorPages(options =>
 {
     options.Conventions.AuthorizeFolder("/");
     options.Conventions.AllowAnonymousToPage("/Login");
-    options.Conventions.AuthorizePage("/Tenants", "Platform");
+    options.Conventions.AuthorizePage("/Domain", "Operator");
     options.Conventions.AddPageApplicationModelConvention("/Login",
         model => model.EndpointMetadata.Add(new EnableRateLimitingAttribute("login")));
 });
@@ -72,8 +75,9 @@ await using (var scope = app.Services.CreateAsyncScope())
 {
     var store = app.Services.GetRequiredService<IControlPlaneStore>();
     await store.MigrateAsync();
-    await Bootstrap.EnsureFirstAdminAsync(
+    await Bootstrap.EnsureDomainAndAdminAsync(
         store, app.Services.GetRequiredService<AccountService>(),
+        app.Services.GetRequiredService<AuthorityOptions>(),
         app.Services.GetRequiredService<BootstrapOptions>(), app.Logger);
 }
 
@@ -100,8 +104,11 @@ api.MapGet("/releases/latest", async (IControlPlaneStore store, CancellationToke
 
 // ---- Installer download (signed-in users only) ----
 
-app.MapGet("/download/{releaseId}", async (string releaseId, IControlPlaneStore store, ReleaseService releases, HttpContext http, CancellationToken ct) =>
+app.MapGet("/download/{releaseId}", async (string releaseId, IControlPlaneStore store, ReleaseService releases, AuthorityOptions authOpts, HttpContext http, CancellationToken ct) =>
 {
+    var me = Principal.From(http.User);
+    if (me is null || !TenantScope.TryResolve(me, null, authOpts.TenantId, out _)) return Results.NotFound();
+
     var release = await store.GetReleaseAsync(releaseId, ct);
     var path = release is null ? null : releases.PathFor(release);
     if (release is null || path is null || !File.Exists(path)) return Results.NotFound();

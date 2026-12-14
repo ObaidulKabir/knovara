@@ -1,50 +1,59 @@
 @page
 @inject IControlPlaneStore Store
+@inject AuthorityOptions Authority
 @{
     ViewData["Title"] = "Overview";
-    var me = Principal.From(User)!;
-    var tenants = await Store.ListTenantsAsync(me.IsPlatform ? null : me.TenantId, HttpContext.RequestAborted);
-    var current = await Store.GetCurrentReleaseAsync(HttpContext.RequestAborted);
 }
 
-<h1>Overview</h1>
-<p class="sub">@(me.IsPlatform ? "Every tenant on this deployment." : "Your organization's registered desktops.")</p>
+@if (DomainInfo is not null)
+{
+    <h1>Overview</h1>
+    <p class="sub">@DomainInfo.Name (<span class="mono">@DomainInfo.TenantId</span>) · customer authority domain.</p>
 
-<table>
-    <thead>
-        <tr><th>Tenant</th><th>Name</th><th class="num">Active devices</th><th></th></tr>
-    </thead>
-    <tbody>
-    @foreach (var t in tenants)
-    {
-        <tr>
-            <td class="mono">@t.TenantId</td>
-            <td>@t.Name</td>
-            <td class="num">@t.ActiveDevices@(t.DeviceLimit is { } l ? $" / {l}" : "")</td>
-            <td>
-                <a href="/Devices?tenant=@t.TenantId">Devices</a> ·
-                <a href="/Codes?tenant=@t.TenantId">Enrollment codes</a>
-            </td>
-        </tr>
-    }
-    @if (tenants.Count == 0)
-    {
-        <tr><td colspan="4" class="empty">@(me.IsPlatform ? "No tenants yet. Create one on the Tenants page." : "No tenant found for this account.")</td></tr>
-    }
-    </tbody>
-</table>
+    <div class="card">
+        <div>
+            <strong>@DomainInfo.Name</strong> <span class="mono muted">(@DomainInfo.TenantId)</span>
+        </div>
+        <div class="muted" style="margin-top:4px">
+            Active devices: <strong>@DomainInfo.ActiveDevices</strong>@(DomainInfo.DeviceLimit is { } l ? $" / {l}" : "")
+            · <a href="/Devices">Devices</a> · <a href="/Codes">Enrollment codes</a>
+            @if (IsOperator) { <span>· <a href="/Domain">Domain &amp; access</a></span> }
+        </div>
+    </div>
 
-<h2>Desktop installer</h2>
-<div class="card">
-    @if (current is null)
+    <h2>Installer</h2>
+    <div class="card">
+        @if (CurrentRelease is null)
+        {
+            <span class="muted">No installer has been published yet.@(IsOperator ? " Upload one on the Downloads page." : "")</span>
+        }
+        else
+        {
+            <p class="muted" style="margin:0 0 10px">Includes the local runtime, the <code>knovara</code> CLI and the MCP server for Claude Code, alongside
+                the desktop app. No account needed - install it and add a folder. Enroll only if you want this organization's shared server.</p>
+            <strong>Knovara @CurrentRelease.Version</strong>
+            <span class="muted"> · @(CurrentRelease.SizeBytes / (1024 * 1024)) MB</span>
+            <div><a class="btn primary" style="display:inline-block;margin-top:10px" href="/download/@CurrentRelease.ReleaseId">Download installer</a>
+            <a href="/Downloads" style="margin-left:12px">All versions and checksums</a></div>
+        }
+    </div>
+}
+
+@functions {
+    public Tenant? DomainInfo { get; set; }
+    public Release? CurrentRelease { get; set; }
+    public bool IsOperator { get; set; }
+
+    public async Task<IActionResult> OnGetAsync()
     {
-        <span class="muted">No installer has been published yet.@(me.IsPlatform ? " Upload one on the Downloads page." : "")</span>
+        var me = Principal.From(User)!;
+        if (!TenantScope.TryResolve(me, null, Authority.TenantId, out var domainId)) return NotFound();
+
+        IsOperator = me.IsOperator;
+        DomainInfo = await Store.GetTenantAsync(domainId, HttpContext.RequestAborted);
+        if (DomainInfo is null) return NotFound();
+
+        CurrentRelease = await Store.GetCurrentReleaseAsync(HttpContext.RequestAborted);
+        return Page();
     }
-    else
-    {
-        <strong>Knovara Desktop @current.Version</strong>
-        <span class="muted"> · @(current.SizeBytes / (1024 * 1024)) MB</span>
-        <div><a class="btn primary" style="display:inline-block;margin-top:10px" href="/download/@current.ReleaseId">Download installer</a>
-        <a href="/Downloads" style="margin-left:12px">All versions and checksums</a></div>
-    }
-</div>
+}

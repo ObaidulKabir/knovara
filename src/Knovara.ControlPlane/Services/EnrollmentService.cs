@@ -18,9 +18,9 @@ public sealed record SessionResult(DeviceSession? Session, SessionFailure Failur
     public static SessionResult Fail(SessionFailure f, string message) => new(null, f, message);
 }
 
-/// <summary>Registers devices from enrollment codes and exchanges a device's secret for short-lived access tokens.</summary>
+/// <summary>Registers devices from enrollment codes and exchanges a device's secret for short-lived access tokens within this deployment's authority domain.</summary>
 public sealed class EnrollmentService(
-    IControlPlaneStore store, DeviceTokenIssuer issuer, DataPlaneOptions dataPlane, TimeProvider clock)
+    IControlPlaneStore store, DeviceTokenIssuer issuer, DataPlaneOptions dataPlane, AuthorityOptions authority, TimeProvider clock)
 {
     private const int MaxNameLength = 80;
 
@@ -47,7 +47,12 @@ public sealed class EnrollmentService(
             case EnrollOutcome.InvalidCode:
                 return SessionResult.Fail(SessionFailure.InvalidCode, InvalidCodeMessage);
             case EnrollOutcome.DeviceLimitReached:
-                return SessionResult.Fail(SessionFailure.DeviceLimitReached, "This tenant has reached its device limit. Ask your administrator to revoke an unused device.");
+                return SessionResult.Fail(SessionFailure.DeviceLimitReached, "This domain has reached its device limit. Ask your administrator to revoke an unused device.");
+        }
+
+        if (!string.Equals(enrolled.TenantId, authority.TenantId, StringComparison.Ordinal))
+        {
+            return SessionResult.Fail(SessionFailure.InvalidCode, InvalidCodeMessage);
         }
 
         return SessionResult.Ok(await BuildSessionAsync(deviceId, secret, enrolled.TenantId!, ct));
@@ -62,8 +67,10 @@ public sealed class EnrollmentService(
 
         var credential = await store.GetDeviceCredentialAsync(request.DeviceId, ct);
 
-        // Unknown device and wrong secret are indistinguishable to the caller.
-        if (credential is null || !DeviceSecrets.Verify(request.DeviceSecret, credential.SecretHash))
+        // Unknown device, wrong secret, and credentials from another domain are indistinguishable to the caller.
+        if (credential is null
+            || !string.Equals(credential.TenantId, authority.TenantId, StringComparison.Ordinal)
+            || !DeviceSecrets.Verify(request.DeviceSecret, credential.SecretHash))
         {
             return SessionResult.Fail(SessionFailure.InvalidCredentials, "Unknown device or wrong secret.");
         }
