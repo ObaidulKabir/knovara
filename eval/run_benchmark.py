@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
 import sys
 import time
@@ -31,12 +32,15 @@ MODES = ["Lexical", "Semantic", "Hybrid", "HybridRerank", "Adaptive"]  # must ma
 CUTOFFS = [1, 3, 5, 10]
 
 
-def search(base_url: str, tenant: str, question: str, mode: str, top_k: int) -> tuple[list[dict], float, bool]:
+def search(base_url: str, tenant: str, question: str, mode: str, top_k: int, token: str | None = None) -> tuple[list[dict], float, bool]:
     body = json.dumps({"question": question, "mode": mode, "topK": top_k}).encode()
+    headers = {"Content-Type": "application/json", "X-Tenant-Id": tenant}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(
         f"{base_url}/api/retrieval/search",
         data=body,
-        headers={"Content-Type": "application/json", "X-Tenant-Id": tenant},
+        headers=headers,
         method="POST",
     )
     started = time.perf_counter()
@@ -69,6 +73,7 @@ def main() -> int:
     # in the first two runs of this benchmark.
     parser.add_argument("--base-url", default="http://127.0.0.1:5299")
     parser.add_argument("--tenant", default="acme")
+    parser.add_argument("--token", default=os.environ.get("KNOVARA_JWT"))
     parser.add_argument("--modes", default=",".join(MODES))
     parser.add_argument("--questions", default=str(Path(__file__).with_name("questions.json")))
     parser.add_argument("--out", default=str(Path(__file__).parent / "results"))
@@ -86,12 +91,12 @@ def main() -> int:
         misses[mode] = []
         errors = reranked = 0
         try:
-            search(args.base_url, args.tenant, "warm up", mode, 10)  # first call pays connection/model warm-up
+            search(args.base_url, args.tenant, "warm up", mode, 10, args.token)  # first call pays connection/model warm-up
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
             print(f"{mode} warm-up failed ({exc}); continuing", file=sys.stderr)
         for q in questions:
             try:
-                evidence, latency, was_reranked = search(args.base_url, args.tenant, q["question"], mode, 10)
+                evidence, latency, was_reranked = search(args.base_url, args.tenant, q["question"], mode, 10, args.token)
             except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
                 # A single slow/failed call (CPU inference time varies a lot with real passage length)
                 # counts as a miss rather than aborting every other question's result in this mode.

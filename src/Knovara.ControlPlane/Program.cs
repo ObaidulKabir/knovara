@@ -23,6 +23,7 @@ builder.Services.AddSingleton(NpgsqlDataSource.Create(postgres));
 builder.Services.AddSingleton<IControlPlaneStore, PostgresControlPlaneStore>();
 builder.Services.AddSingleton<DeviceTokenIssuer>();
 builder.Services.AddSingleton<EnrollmentService>();
+builder.Services.AddSingleton<ServiceCredentialService>();
 builder.Services.AddSingleton<AccountService>();
 builder.Services.AddSingleton<ReleaseService>();
 
@@ -82,7 +83,10 @@ app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
 
-// ---- Desktop-facing API (no cookies; the device secret is the credential) ----
+// ---- Desktop-facing & service API (no cookies; the device or service secret is the credential) ----
+
+// Public JWKS endpoint so the data-plane API (and other verifiers) can verify tokens without sharing a symmetric secret.
+app.MapGet("/.well-known/jwks.json", (DeviceTokenIssuer issuer) => Results.Content(issuer.GetJwksJson(), "application/json"));
 
 var api = app.MapGroup("/api");
 
@@ -91,6 +95,9 @@ api.MapPost("/enroll", async (EnrollmentRequest request, EnrollmentService enrol
 
 api.MapPost("/device/token", async (TokenRequest request, EnrollmentService enrollment, CancellationToken ct)
     => ToHttp(await enrollment.RefreshAsync(request, ct))).RequireRateLimiting("token");
+
+api.MapPost("/service/token", async (ServiceTokenRequest request, ServiceCredentialService services, CancellationToken ct)
+    => ToServiceHttp(await services.ExchangeTokenAsync(request, ct))).RequireRateLimiting("token");
 
 // Public by design: only version metadata, so a desktop can tell whether it is out of date.
 api.MapGet("/releases/latest", async (IControlPlaneStore store, CancellationToken ct) =>
@@ -120,6 +127,14 @@ static IResult ToHttp(SessionResult result) => result.Failure switch
     SessionFailure.InvalidCode or SessionFailure.BadRequest => Results.Problem(result.Message, statusCode: 400, title: "Request rejected"),
     SessionFailure.DeviceLimitReached => Results.Problem(result.Message, statusCode: 409, title: "Device limit reached"),
     SessionFailure.Revoked => Results.Problem(result.Message, statusCode: 403, title: "Device revoked"),
+    _ => Results.Problem(result.Message, statusCode: 401, title: "Unauthorized")
+};
+
+static IResult ToServiceHttp(ServiceTokenResult result) => result.Failure switch
+{
+    ServiceTokenFailure.None => Results.Ok(result.Session),
+    ServiceTokenFailure.BadRequest => Results.Problem(result.Message, statusCode: 400, title: "Request rejected"),
+    ServiceTokenFailure.Revoked => Results.Problem(result.Message, statusCode: 403, title: "Credential revoked"),
     _ => Results.Problem(result.Message, statusCode: 401, title: "Unauthorized")
 };
 

@@ -300,3 +300,71 @@ public class DeviceStoreTests : IDisposable
         Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(FilePath)!, "*.tmp"));
     }
 }
+
+public class ServiceTokenProviderTests
+{
+    [Fact]
+    public async Task RefreshServiceToken_PostsCredentials_CachesAndRefreshesBeforeExpiry()
+    {
+        var start = new DateTimeOffset(2026, 6, 1, 12, 0, 0, TimeSpan.Zero);
+        var clock = new TestClock(start);
+        var callCount = 0;
+        var handler = new FakeHandler((req, body) =>
+        {
+            callCount++;
+            Assert.Equal("http://cp.test/api/service/token", req.RequestUri!.ToString());
+            using var doc = JsonDocument.Parse(body!);
+            Assert.Equal("svc_123", doc.RootElement.GetProperty("serviceId").GetString());
+            Assert.Equal("svc_sec", doc.RootElement.GetProperty("serviceSecret").GetString());
+            return Responses.Json(HttpStatusCode.OK, JsonSerializer.Serialize(new
+            {
+                serviceId = "svc_123",
+                kind = "tenant",
+                tenantId = "acme",
+                apiBaseUrl = "http://api.test",
+                accessToken = $"tok-{callCount}",
+                expiresAt = clock.GetUtcNow().UtcDateTime.AddMinutes(15)
+            }));
+        });
+
+        var provider = new ServiceTokenProvider(
+            new ControlPlaneClient(new HttpClient(handler)),
+            new ServiceIdentity("http://cp.test", "svc_123", "svc_sec"),
+            clock);
+
+        Assert.Equal("tok-1", await provider.GetAccessTokenAsync());
+        Assert.Equal("acme", provider.TenantId);
+        Assert.Equal("tok-1", await provider.GetAccessTokenAsync());
+        Assert.Equal(1, callCount);
+
+        clock.Advance(TimeSpan.FromMinutes(14).Add(TimeSpan.FromSeconds(5)));
+        Assert.Equal("tok-2", await provider.GetAccessTokenAsync());
+        Assert.Equal(2, callCount);
+    }
+
+    [Fact]
+    public async Task BearerTokenHandler_AttachesServiceTokenToOutgoingRequests()
+    {
+        var clock = new TestClock(DateTimeOffset.UtcNow);
+        var cpHandler = new FakeHandler((_, _) => Responses.Json(HttpStatusCode.OK, JsonSerializer.Serialize(new
+        {
+            serviceId = "wrk_1",
+            kind = "worker",
+            tenantId = (string?)null,
+            apiBaseUrl = "http://api.test",
+            accessToken = "worker-jwt-1",
+            expiresAt = clock.GetUtcNow().UtcDateTime.AddMinutes(15)
+        })));
+        var apiHandler = new FakeHandler((_, _) => Responses.Json(HttpStatusCode.OK, "{}"));
+
+        var provider = new ServiceTokenProvider(
+            new ControlPlaneClient(new HttpClient(cpHandler)),
+            new ServiceIdentity("http://cp.test", "wrk_1", "sec"),
+            clock);
+        using var apiClient = new HttpClient(new BearerTokenHandler(provider) { InnerHandler = apiHandler });
+
+        await apiClient.PostAsync("http://api.test/api/resources/r1/version", new StringContent("{}"));
+
+        Assert.Equal("Bearer worker-jwt-1", apiHandler.Calls[0].Auth);
+    }
+}

@@ -21,7 +21,7 @@
             <td class="mono">@t.TenantId</td>
             <td>@t.Name</td>
             <td class="num">@t.ActiveDevices@(t.DeviceLimit is { } l ? $" / {l}" : " (no limit)")</td>
-            <td><a href="/Devices?tenant=@t.TenantId">Devices</a> · <a href="/Codes?tenant=@t.TenantId">Enrollment codes</a></td>
+            <td><a href="/Devices?tenant=@t.TenantId">Devices</a> · <a href="/Codes?tenant=@t.TenantId">Enrollment codes</a> · <a href="/ServiceTokens?tenant=@t.TenantId">Service tokens</a></td>
         </tr>
     }
     @if (tenants.Count == 0) { <tr><td colspan="4" class="empty">No tenants yet.</td></tr> }

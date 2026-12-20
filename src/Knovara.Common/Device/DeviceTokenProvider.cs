@@ -1,52 +1,48 @@
 namespace Knovara.Common.Device;
 
+/// <summary>Supplies a valid bearer token on demand, refreshing before expiry.</summary>
+public interface ITokenProvider
+{
+    Task<string> GetAccessTokenAsync(CancellationToken ct = default);
+}
+
 /// <summary>
-/// Keeps a valid access token ready for the API. Tokens are short-lived on purpose (so that revoking a device
-/// takes effect quickly), so this refreshes shortly before expiry, and concurrent callers share one refresh.
+/// Shared single-flight refresh loop for short-lived access tokens so concurrent callers share one refresh
+/// and tokens are renewed before <see cref="RefreshMargin"/> prior to expiry.
 /// </summary>
-public sealed class DeviceTokenProvider
+public abstract class RefreshingTokenProvider<TSession> : ITokenProvider where TSession : class
 {
     /// <summary>Refresh this long before expiry so a token never expires mid-request.</summary>
     public static readonly TimeSpan RefreshMargin = TimeSpan.FromSeconds(60);
 
-    private readonly ControlPlaneClient _client;
-    private readonly DeviceIdentity _identity;
-    private readonly string _appVersion;
-    private readonly string _os;
     private readonly TimeProvider _clock;
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private DeviceSession? _current;
+    private TSession? _current;
 
-    public DeviceTokenProvider(
-        ControlPlaneClient client, DeviceIdentity identity, string appVersion, string os, TimeProvider? clock = null, DeviceSession? initial = null)
+    protected RefreshingTokenProvider(TimeProvider? clock, TSession? initial = null)
     {
-        _client = client;
-        _identity = identity;
-        _appVersion = appVersion;
-        _os = os;
         _clock = clock ?? TimeProvider.System;
         _current = initial;
     }
 
-    public string TenantId => _identity.TenantId;
-    public string ApiBaseUrl => _current?.ApiBaseUrl ?? _identity.ApiBaseUrl;
-    public string ControlPlaneUrl => _identity.ControlPlaneUrl;
+    protected TSession? Current => _current;
 
-    /// <summary>The newest installer version the control plane has published, as of the last refresh. Null if none.</summary>
-    public string? LatestVersion => _current?.LatestVersion;
+    protected abstract string GetAccessToken(TSession session);
+    protected abstract DateTime GetExpiresAt(TSession session);
+    protected abstract Task<TSession> RefreshSessionAsync(CancellationToken ct);
 
     public async Task<string> GetAccessTokenAsync(CancellationToken ct = default)
     {
-        if (IsFresh(_current)) return _current!.AccessToken;
+        if (IsFresh(_current)) return GetAccessToken(_current!);
 
         await _gate.WaitAsync(ct);
         try
         {
             // Another caller may have refreshed while this one waited for the gate.
-            if (IsFresh(_current)) return _current!.AccessToken;
+            if (IsFresh(_current)) return GetAccessToken(_current!);
 
-            _current = await _client.RefreshAsync(_identity, _appVersion, _os, ct);
-            return _current.AccessToken;
+            _current = await RefreshSessionAsync(ct);
+            return GetAccessToken(_current);
         }
         finally
         {
@@ -54,12 +50,48 @@ public sealed class DeviceTokenProvider
         }
     }
 
-    private bool IsFresh(DeviceSession? session)
-        => session is not null && session.ExpiresAt - RefreshMargin > _clock.GetUtcNow().UtcDateTime;
+    private bool IsFresh(TSession? session)
+        => session is not null && GetExpiresAt(session) - RefreshMargin > _clock.GetUtcNow().UtcDateTime;
 }
 
-/// <summary>Adds the device's current access token to every request, refreshing it when needed.</summary>
-public sealed class BearerTokenHandler(DeviceTokenProvider tokens) : DelegatingHandler
+/// <summary>
+/// Keeps a valid device access token ready for the API. Tokens are short-lived on purpose (so that revoking a device
+/// takes effect quickly), so this refreshes shortly before expiry, and concurrent callers share one refresh.
+/// </summary>
+public sealed class DeviceTokenProvider(
+    ControlPlaneClient client, DeviceIdentity identity, string appVersion, string os, TimeProvider? clock = null, DeviceSession? initial = null)
+    : RefreshingTokenProvider<DeviceSession>(clock, initial)
+{
+    public string TenantId => identity.TenantId;
+    public string ApiBaseUrl => Current?.ApiBaseUrl ?? identity.ApiBaseUrl;
+    public string ControlPlaneUrl => identity.ControlPlaneUrl;
+
+    /// <summary>The newest installer version the control plane has published, as of the last refresh. Null if none.</summary>
+    public string? LatestVersion => Current?.LatestVersion;
+
+    protected override string GetAccessToken(DeviceSession session) => session.AccessToken;
+    protected override DateTime GetExpiresAt(DeviceSession session) => session.ExpiresAt;
+    protected override Task<DeviceSession> RefreshSessionAsync(CancellationToken ct)
+        => client.RefreshAsync(identity, appVersion, os, ct);
+}
+
+/// <summary>Keeps a valid service access token ready for the CLI, MCP server, or worker.</summary>
+public sealed class ServiceTokenProvider(
+    ControlPlaneClient client, ServiceIdentity identity, TimeProvider? clock = null, ServiceTokenSession? initial = null)
+    : RefreshingTokenProvider<ServiceTokenSession>(clock, initial)
+{
+    public string? TenantId => Current?.TenantId;
+    public string? ApiBaseUrl => Current?.ApiBaseUrl;
+    public string ControlPlaneUrl => identity.ControlPlaneUrl;
+
+    protected override string GetAccessToken(ServiceTokenSession session) => session.AccessToken;
+    protected override DateTime GetExpiresAt(ServiceTokenSession session) => session.ExpiresAt;
+    protected override Task<ServiceTokenSession> RefreshSessionAsync(CancellationToken ct)
+        => client.RefreshServiceTokenAsync(identity, ct);
+}
+
+/// <summary>Adds a current access token to every request, refreshing it when needed.</summary>
+public sealed class BearerTokenHandler(ITokenProvider tokens) : DelegatingHandler
 {
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {

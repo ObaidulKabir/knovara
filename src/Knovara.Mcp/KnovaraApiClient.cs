@@ -1,6 +1,8 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Knovara.Common.Device;
 using ModelContextProtocol;
 
 namespace Knovara.Mcp;
@@ -36,8 +38,19 @@ public sealed class KnovaraApiClient
         http.DefaultRequestHeaders.Add("X-Tenant-Id", tenantId);
         if (!string.IsNullOrWhiteSpace(jwt))
         {
-            http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", jwt);
+            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt);
         }
+        return http;
+    }
+
+    public static HttpClient CreateHttpClient(string baseUrl, string tenantId, ITokenProvider tokens)
+    {
+        var http = new HttpClient(new BearerTokenHandler(tokens) { InnerHandler = new HttpClientHandler() })
+        {
+            BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/"),
+            Timeout = TimeSpan.FromSeconds(180)
+        };
+        http.DefaultRequestHeaders.Add("X-Tenant-Id", tenantId);
         return http;
     }
 

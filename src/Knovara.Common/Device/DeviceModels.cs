@@ -33,6 +33,21 @@ public enum ControlPlaneFailure
     Unexpected
 }
 
+/// <summary>What the control plane returns when a service credential exchanges its secret for a short-lived access token.</summary>
+public sealed record ServiceTokenSession(
+    string ServiceId,
+    string Kind,
+    string? TenantId,
+    string ApiBaseUrl,
+    string AccessToken,
+    DateTime ExpiresAt);
+
+/// <summary>What a CLI, MCP server, or worker uses to obtain fresh access tokens from the control plane.</summary>
+public sealed record ServiceIdentity(
+    string ControlPlaneUrl,
+    string ServiceId,
+    string ServiceSecret);
+
 /// <summary>A failure talking to the control plane whose message is safe and useful to show to the user.</summary>
 public sealed class ControlPlaneException(string message, ControlPlaneFailure failure) : Exception(message)
 {
